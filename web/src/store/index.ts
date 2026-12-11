@@ -1126,6 +1126,20 @@ function applyBootstrap(
   });
 }
 
+// Calendar overlays behind the "Everywhere" toggle: the linked partner's
+// calendar (when a link is accepted) and the opposite-side workspace
+// projection (personal when in a team workspace, work when in personal).
+// Each loader is silent on failure.
+function loadOverlays(get: () => FiraState): Promise<unknown> {
+  const s = get();
+  const inTeamWorkspace = s.workspaces.find((w) => w.id === s.activeWorkspaceId)?.is_personal === false;
+  const hasAcceptedLink = s.links.some((l) => l.status === 'accepted');
+  return Promise.all([
+    hasAcceptedLink ? s.loadLinkedCalendar() : Promise.resolve(),
+    inTeamWorkspace ? s.loadPersonalCalendar() : s.loadWorkCalendar(),
+  ]);
+}
+
 export const useFira = create<FiraState>()(persist((set, get) => ({
   authChecked: false,
   loaded: false,
@@ -1256,6 +1270,13 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
       setActiveWorkspaceId(active.id);
       const data: Bootstrap = await api.bootstrap();
       applyBootstrap(set, get, data, me, active, workspaces, false);
+      // Pull the "Everywhere" overlays (linked account + other
+      // workspaces) now that bootstrap has landed. The App-level effects
+      // that also load them key off links / activeWorkspaceId, which are
+      // persisted — so on a reload they fire against the cached snapshot
+      // before bootstrap and never re-fire when bootstrap writes the same
+      // values back, leaving the overlays empty until a manual refresh.
+      void loadOverlays(get);
       // Restore this account's shared scope and List's last individual
       // project. A deleted or inaccessible project falls back to All.
       if (lastView) {
@@ -1396,15 +1417,11 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
     // bootstrap. Each helper is already idempotent and gated on its
     // own preconditions (link accepted, personal overlay applicable,
     // etc.) so calling them all unconditionally is safe.
-    const s = get();
-    const inTeamWorkspace = s.workspaces.find((w) => w.id === s.activeWorkspaceId)?.is_personal === false;
-    const hasAcceptedLink = s.links.some((l) => l.status === 'accepted');
     await Promise.all([
       get().reloadWorkspaces(),
       get().reloadLinks(),
       get().reloadWorkspaceInvites(),
-      hasAcceptedLink ? get().loadLinkedCalendar() : Promise.resolve(),
-      inTeamWorkspace ? get().loadPersonalCalendar() : get().loadWorkCalendar(),
+      loadOverlays(get),
     ]);
   },
 
@@ -1460,6 +1477,7 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
     });
     const data = await api.bootstrap();
     applyBootstrap(set, get, data, me, ws, get().workspaces, get().playgroundMode);
+    void loadOverlays(get);
   },
 
   reloadWorkspaces: async () => {

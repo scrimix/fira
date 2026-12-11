@@ -186,6 +186,11 @@ body {
   overflow: hidden;
 }
 button { font: inherit; color: inherit; background: transparent; border: 0; padding: 0; cursor: pointer; }
+/* Buttons are controls, not copy: a double-click or drag across one
+ * shouldn't highlight its label. Fields nested inside a role="button"
+ * wrapper keep normal selection (Safari won't edit inside user-select:none). */
+button, [role="button"] { -webkit-user-select: none; user-select: none; }
+[role="button"] :is(input, textarea, [contenteditable="true"]) { -webkit-user-select: text; user-select: text; }
 input, textarea, select { font-family: inherit; }
 
 .app {
