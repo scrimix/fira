@@ -72,10 +72,11 @@ async function parseBlobResponse(res: Response): Promise<Blob> {
   return res.blob() as Promise<Blob>;
 }
 
-async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function req<T>(method: string, path: string, body?: unknown, workspaceId?: string | null): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
-  if (activeWorkspaceId) headers['x-workspace-id'] = activeWorkspaceId;
+  const ws = workspaceId ?? activeWorkspaceId;
+  if (ws) headers['x-workspace-id'] = ws;
   const res = await fetch(`${BASE}${path}`, {
     method,
     credentials: 'same-origin',
@@ -141,6 +142,8 @@ export interface OpResult {
   op_id: string;
   status: 'ok' | 'error';
   error?: string;
+  // The op's row in the change log (absent from older servers).
+  seq?: number;
 }
 
 export interface ChangesResponse {
@@ -242,8 +245,9 @@ export const api = {
   /// shared workspace — needed when adding a brand-new Google sign-in.
   listAllUsersForWorkspace: (id: string) =>
     req<User[]>('GET', `/workspaces/${id}/all-users`),
-  postOps: (ops: import('./store/outbox').Op[]) =>
-    req<{ results: OpResult[] }>('POST', '/ops', { ops }),
+  // Sent with the ops' own workspace, which may not be the active one.
+  postOps: (ops: import('./store/outbox').Op[], workspaceId?: string | null) =>
+    req<{ results: OpResult[] }>('POST', '/ops', { ops }, workspaceId),
   getChanges: (since: number) =>
     req<ChangesResponse>('GET', `/changes?since=${since}`),
   // Automation tokens for task-cli (sprint 34). Scoped to the active

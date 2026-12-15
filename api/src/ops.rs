@@ -377,6 +377,11 @@ pub struct OpResult {
     pub status: &'static str, // "ok" | "error"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The op's row in the change log. A client that receives a bootstrap
+    /// snapshot compares it with the snapshot's cursor to tell whether the
+    /// snapshot already contains this write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -393,10 +398,13 @@ pub async fn post_ops(
     for env in req.ops {
         let res = apply_one(&s.pool, ctx.user.id, ctx.workspace_id, env, &s.storage).await;
         results.push(match res {
-            Ok((op_id, _outcome)) => OpResult {
+            Ok((op_id, outcome)) => OpResult {
                 op_id,
                 status: "ok",
                 error: None,
+                seq: match outcome {
+                    ApplyOutcome::Applied(seq) | ApplyOutcome::AlreadyApplied(seq) => seq,
+                },
             },
             Err((op_id, e)) => {
                 // Transient DB errors (stale pool connection killed by
@@ -419,6 +427,7 @@ pub async fn post_ops(
                     op_id,
                     status: "error",
                     error: Some(e.to_string()),
+                    seq: None,
                 }
             }
         });
@@ -441,9 +450,11 @@ fn is_transient_db_error(e: &anyhow::Error) -> bool {
     false
 }
 
+/// Both carry the op's seq in the change log. A retry of an op that was
+/// applied before looks its seq up; `None` only if that lookup fails.
 enum ApplyOutcome {
-    Applied,
-    AlreadyApplied,
+    Applied(Option<i64>),
+    AlreadyApplied(Option<i64>),
 }
 
 async fn apply_one(
@@ -539,19 +550,24 @@ async fn apply_one(
             block_owner,
         )
         .await?;
-        if !logged {
+        let Some(seq) = logged else {
             tx.rollback().await?;
-            return Ok(ApplyOutcome::AlreadyApplied);
-        }
+            let seq: Option<i64> = sqlx::query_scalar("SELECT seq FROM processed_ops WHERE op_id = $1")
+                .bind(&op_id)
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None);
+            return Ok(ApplyOutcome::AlreadyApplied(seq));
+        };
         tx.commit().await?;
-        Ok(ApplyOutcome::Applied)
+        Ok(ApplyOutcome::Applied(Some(seq)))
     })
     .await;
 
     // Fire-and-forget: never let Jira's latency/availability sit on the
     // critical path of an /ops response. Same posture as gcal's background
     // sync from bootstrap.
-    if matches!(result, Ok(ApplyOutcome::Applied)) {
+    if matches!(result, Ok(ApplyOutcome::Applied(_))) {
         if let Some(block_id) = block_update_id {
             let pool = pool.clone();
             tokio::spawn(async move {
@@ -578,10 +594,10 @@ async fn apply_one(
     }
 }
 
-/// Append an applied op to the change log and nudge listeners. Returns
-/// `false` when `op_id` is already in the log, i.e. this is a retry of an
-/// op that was applied before; the caller must then roll back its own
-/// writes so nothing is applied twice.
+/// Append an applied op to the change log and nudge listeners. Returns the
+/// op's seq, or `None` when `op_id` is already in the log, i.e. this is a
+/// retry of an op that was applied before; the caller must then roll back
+/// its own writes so nothing is applied twice.
 ///
 /// The NOTIFY fires only on commit (it is transactional). Listeners on
 /// every API instance receive it and dispatch to local WS clients.
@@ -595,7 +611,7 @@ pub(crate) async fn log_op(
     project_id: Option<Uuid>,
     workspace_id: Uuid,
     block_owner: Option<Uuid>,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Option<i64>> {
     let inserted: Option<(i64,)> = sqlx::query_as(
         "INSERT INTO processed_ops (op_id, user_id, kind, payload, project_id, workspace_id, block_user_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -612,13 +628,13 @@ pub(crate) async fn log_op(
     .fetch_optional(&mut **tx)
     .await?;
     let Some((seq,)) = inserted else {
-        return Ok(false);
+        return Ok(None);
     };
     sqlx::query("SELECT pg_notify('ops_changes', $1)")
         .bind(crate::pubsub::format_payload(workspace_id, seq))
         .execute(&mut **tx)
         .await?;
-    Ok(true)
+    Ok(Some(seq))
 }
 
 /// Check a goal's scope refs resolve inside the caller's view of this

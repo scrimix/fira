@@ -68,3 +68,8 @@ assignee: id Person? from AssigneeSaved;
 - In `ReloadBeforeFix`, why exactly the early request came back with nothing is assumed (it fails, and the failure is swallowed). The code shows the trigger, not the failure.
 - `TabsConverge` and `LinkedCalendarShown` allow 1 min. Those are my numbers.
 - Last-write-wins by arrival order is treated as intended (spec §6).
+
+## After the model: the dropped-edits fix (branch fix-dropped-outbox)
+The scenarios in `offline-edits.pulse` (`ReloadAfterOffline`, `SwitchWorkspaceWhileQueued`, `SwitchThenPush`) describe the code **before** this fix. With it, a bootstrap keeps the outbox and applies the person's pending and recently accepted edits again on top of the snapshot. Each op carries its workspace and is sent with that workspace's header. `/ops` returns each op's seq, so the tab can tell whether a snapshot already holds the edit. The model has not been revised to the new design yet. Doing that is the next step: `NoSilentLoss` should then hold in all three scenarios.
+
+Found while fixing, and not in the model: `/bootstrap` read its cursor after the data, so a write in between reached neither the snapshot nor the change feed. And `pollChanges` checked its own edits against a copy of `appliedOpIds` taken before the request, so an edit made during a pull could be applied twice, the older value last. The model's change feed was too coarse to show either. Both are fixed on the same branch.

@@ -158,6 +158,12 @@ interface FiraState {
   // when the server echoes them back via /changes we skip re-applying.
   // Value is the wallclock timestamp at insertion — used for GC.
   appliedOpIds: Map<string, number>;
+  // Ops the server accepted, with their seq, until a bootstrap snapshot is
+  // known to contain them. A snapshot taken before such an op landed doesn't,
+  // so it is applied again on top (see `replayLocalOps`). Pulling the op's
+  // row is not enough to forget it: a bootstrap already in flight can still
+  // be older. Not persisted: after a reload the next bootstrap is newer.
+  ackedOps: AckedOp[];
 
   // session
   meId: UUID | null;
@@ -576,10 +582,48 @@ function pushOp(s: FiraState, payload: OpKind): {
   outbox: Op[];
   appliedOpIds: Map<string, number>;
 } {
-  const op = newOp(payload);
+  const op = newOp(payload, undefined, s.activeWorkspaceId);
   const next = new Map(s.appliedOpIds);
   next.set(op.op_id, Date.now());
   return { outbox: [...s.outbox, op], appliedOpIds: next };
+}
+
+export interface AckedOp {
+  op: Op;
+  seq: number;
+  // Wallclock ms when the server accepted it; dropped after APPLIED_TTL_MS,
+  // since no snapshot is in flight that long.
+  at: number;
+}
+
+// A bootstrap snapshot is the server's state at its cursor. The person's
+// own edits that are not in it must be applied again on top, or the view
+// jumps back to the snapshot (and forward again when the echo is pulled),
+// and edits not yet pushed vanish with a cleared outbox:
+//   - every op of this workspace still in the outbox (queued, syncing or
+//     rejected): the server hasn't got it, or hasn't answered yet;
+//   - every accepted op whose seq is after the snapshot's cursor.
+// Their ids stay in appliedOpIds, so their rows are skipped when pulled.
+function replayLocalOps(s: FiraState, cursor: number, workspaceId: string): Partial<FiraState> {
+  const mine = (op: Op) => (op.workspace_id ?? workspaceId) === workspaceId;
+  const acked = s.ackedOps.filter((a) => !mine(a.op) || a.seq > cursor);
+  const replay = [
+    ...acked.filter((a) => mine(a.op)).map((a) => a.op),
+    ...s.outbox.filter(mine),
+  ].sort((a, b) => a.created_at.localeCompare(b.created_at));
+  let next: FiraState = s;
+  const applied = new Map(s.appliedOpIds);
+  for (const op of replay) {
+    next = { ...next, ...applyOpToState(next, op.payload) };
+    applied.set(op.op_id, Date.now());
+  }
+  const patch: Partial<FiraState> = { ackedOps: acked, appliedOpIds: applied };
+  if (replay.length === 0) return patch;
+  const changed: Partial<FiraState> = {};
+  for (const key of Object.keys(next) as (keyof FiraState)[]) {
+    if (next[key] !== s[key]) (changed as Record<string, unknown>)[key] = next[key];
+  }
+  return { ...changed, ...patch };
 }
 
 // Called after the user resolves a failed op (discard / retry-success). If
@@ -1101,8 +1145,6 @@ function applyBootstrap(
     jiraAutoSyncNewBlocks: data.jira?.auto_sync_new_blocks ?? false,
     cursor: data.cursor ?? 0,
     planHistoryVersions: Object.fromEntries(data.projects.map((p) => [p.id, data.cursor ?? 0])),
-    appliedOpIds: new Map(),
-    outbox: [],
     meId: me.id,
     workspaces,
     activeWorkspaceId: active.id,
@@ -1124,6 +1166,10 @@ function applyBootstrap(
     // the user out of list back into calendar.
     view: data.projects.length === 0 ? 'list' : get().view,
   });
+  // The outbox is kept: what the person did and the server hasn't got is
+  // theirs to keep or discard, not the snapshot's. Ops of another
+  // workspace stay queued and are sent with that workspace's header.
+  set(replayLocalOps(get(), data.cursor ?? 0, active.id));
 }
 
 // Calendar overlays behind the "Everywhere" toggle: the linked partner's
@@ -1163,6 +1209,7 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
   cursor: 0,
   planHistoryVersions: {},
   appliedOpIds: new Map(),
+  ackedOps: [],
 
   meId: null,
   workspaces: [],
@@ -1305,7 +1352,7 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
           meId: null,
           users: [], projects: [], tracks: [], sprints: [], tasks: [], blocks: [], gcal: [],
           workspaces: [], activeWorkspaceId: null, myWorkspaceRole: null,
-          outbox: [], cursor: 0, appliedOpIds: new Map(),
+          outbox: [], cursor: 0, appliedOpIds: new Map(), ackedOps: [],
         });
         return;
       }
@@ -1396,17 +1443,18 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
         jiraEmail: data.jira?.email ?? null,
         jiraLastSyncError: data.jira?.last_sync_error ?? null,
         jiraAutoSyncNewBlocks: data.jira?.auto_sync_new_blocks ?? false,
-        // Cursor advances to the bootstrap watermark; the appliedOpIds
-        // dedup map is reset because it's now scoped to a fresh window.
+        // Cursor advances to the bootstrap watermark. appliedOpIds is kept:
+        // the edits replayed below must not be applied twice when pulled.
         cursor: data.cursor ?? s.cursor,
         // Bootstrap can skip unseen feed rows; check cached revision lists
         // conservatively in this recovery path, using incremental requests.
         planHistoryVersions: data.cursor !== undefined && data.cursor !== s.cursor
           ? Object.fromEntries(data.projects.map((p) => [p.id, data.cursor])) : s.planHistoryVersions,
-        appliedOpIds: new Map(),
         lastSyncedAt: Date.now(),
-
       }));
+      // Same as after a full bootstrap: the person's own edits that the
+      // snapshot doesn't have go back on top of it.
+      set((s) => s.activeWorkspaceId ? replayLocalOps(s, s.cursor, s.activeWorkspaceId) : {});
     } catch {
       // Silent — same posture as pollChanges. The next tick (or the
       // user's next manual refresh click) retries.
@@ -1686,8 +1734,15 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
     // resolves them via the SyncPill (Retry / Discard). Network failures
     // are different — that path puts ops back to 'queued' and keeps trying.
     if (outbox.some((o) => o.status === 'error')) return;
-    const batch = outbox.filter((o) => o.status === 'queued').slice(0, SYNC_BATCH_SIZE);
-    if (batch.length === 0) return;
+    // One workspace per request, sent with the header of the workspace the
+    // ops were made in: after a switch, the old workspace's ops still go
+    // to the old workspace. Oldest first, so ops keep their order.
+    const firstQueued = outbox.find((o) => o.status === 'queued');
+    if (!firstQueued) return;
+    const batchWorkspace = firstQueued.workspace_id ?? get().activeWorkspaceId;
+    const batch = outbox
+      .filter((o) => o.status === 'queued' && (o.workspace_id ?? get().activeWorkspaceId) === batchWorkspace)
+      .slice(0, SYNC_BATCH_SIZE);
 
     const batchIds = new Set(batch.map((o) => o.op_id));
     set((s) => ({
@@ -1696,11 +1751,27 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
     }));
 
     try {
-      const { results } = await api.postOps(batch);
+      const { results } = await api.postOps(batch, batchWorkspace);
       const byId = new Map(results.map((r) => [r.op_id, r]));
       const errored: UUID[] = [];
       let firstError: string | null = null;
+      // Accepted ops are remembered with their seq until their row is
+      // pulled, so a snapshot taken before them can be corrected. Without
+      // a seq (an older server) the op's id leaves appliedOpIds instead:
+      // its row is then applied when pulled, as it was before.
+      const acked: AckedOp[] = [];
+      const noSeq: string[] = [];
+      for (const o of batch) {
+        const r = byId.get(o.op_id);
+        if (r?.status !== 'ok') continue;
+        if (typeof r.seq === 'number') acked.push({ op: o, seq: r.seq, at: Date.now() });
+        else noSeq.push(o.op_id);
+      }
       set((s) => ({
+        ackedOps: [...s.ackedOps, ...acked],
+        ...(noSeq.length > 0 ? {
+          appliedOpIds: new Map([...s.appliedOpIds].filter(([id]) => !noSeq.includes(id))),
+        } : {}),
         outbox: s.outbox
           // Drop ops the server accepted; keep + flag the ones it rejected.
           // Ops that weren't part of this batch pass through untouched.
@@ -1812,7 +1883,10 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
           historyVersions[entry.project_id] = entry.seq;
           historyChanged = true;
         }
-        if (appliedOpIds.has(entry.op_id)) continue;
+        // Read the live map: ops pushed while this request was in flight
+        // are ours too, and applying their rows again would put an older
+        // value over a newer local edit (a block jumping back mid-resize).
+        if (get().appliedOpIds.has(entry.op_id)) continue;
         applyRemoteOp(entry);
       }
       // GC: drop appliedOpIds entries older than the TTL. After this much
@@ -1823,11 +1897,17 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
       for (const [id, ts] of trimmed) {
         if (now - ts > APPLIED_TTL_MS) { trimmed.delete(id); didTrim = true; }
       }
-      set({
+      set((s) => ({
         cursor: resp.cursor,
         ...(historyChanged ? { planHistoryVersions: historyVersions } : {}),
-        appliedOpIds: didTrim ? trimmed : appliedOpIds,
-      });
+        // Merge rather than overwrite: ops pushed while this pull was in
+        // flight added their ids, and losing them would apply our own
+        // edits a second time when their rows arrive.
+        appliedOpIds: didTrim
+          ? new Map([...s.appliedOpIds].filter(([id]) => trimmed.has(id) || !appliedOpIds.has(id)))
+          : s.appliedOpIds,
+        ackedOps: s.ackedOps.filter((a) => now - a.at <= APPLIED_TTL_MS),
+      }));
     } finally {
       changesPollInFlight = false;
     }
@@ -3159,6 +3239,16 @@ export const useFira = create<FiraState>()(persist((set, get) => ({
     // workspace so the very first request after reload carries the
     // X-Workspace-Id header even before /me runs.
     if (state.activeWorkspaceId) setActiveWorkspaceId(state.activeWorkspaceId);
+    // The outbox survives a reload now (a bootstrap no longer clears it).
+    // An op saved while its push was in flight would stay 'syncing' and
+    // never be sent: queue it again. Sending it twice is safe, the server
+    // drops a repeated op_id. Ops from before ops carried their workspace
+    // were made in the workspace the tab was in.
+    state.outbox = (state.outbox ?? []).map((o) => ({
+      ...o,
+      status: o.status === 'syncing' ? 'queued' as const : o.status,
+      workspace_id: o.workspace_id ?? state.activeWorkspaceId,
+    }));
     // Same rename fixup as loadLastView: a blob written by a pre-rename
     // build persists view: 'inbox', which matches neither branch and
     // leaves the sidebar with nothing highlighted.

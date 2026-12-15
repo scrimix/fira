@@ -112,14 +112,20 @@ export interface Op {
   // state so each op carries its own snapshot. Discard applies these in
   // order so local state stays consistent with what the server has.
   inverse?: OpKind[];
+  // The workspace the op was made in. It is sent with that workspace's
+  // header even after the tab has switched to another one; otherwise the
+  // server looks for the task in the wrong workspace and rejects it.
+  // Missing only on ops persisted by an older build.
+  workspace_id?: string | null;
 }
 
-export function newOp(payload: OpKind, inverse?: OpKind[]): Op {
+export function newOp(payload: OpKind, inverse?: OpKind[], workspace_id?: string | null): Op {
   return {
     op_id: crypto.randomUUID(),
     created_at: new Date().toISOString(),
     status: 'queued',
     payload,
     inverse,
+    workspace_id,
   };
 }

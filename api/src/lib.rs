@@ -107,6 +107,12 @@ pub async fn load_bootstrap(
     // a bootstrap to one connection at a time. The latency cost is
     // negligible: the `tasks` query dominates and the other 11 are
     // sub-millisecond.
+    // The cursor is read before any data. A write that commits while the
+    // queries below run is then either in the snapshot or after the cursor
+    // (and pulled from the change feed), or both, which is harmless since
+    // applying a row twice is idempotent. Read after the data, a write in
+    // between was in neither, and the tab missed it until the next reload.
+    let cursor = ops::current_cursor(pool).await?;
     let users = db::list_users_in_scope(pool, workspace_id, user_id).await?;
     let projects = db::list_projects_in_scope(pool, &scope).await?;
     let tracks = db::list_tracks_in_scope(pool, &scope).await?;
@@ -118,7 +124,6 @@ pub async fn load_bootstrap(
     let gcal = db::list_gcal_for_user(pool, user_id).await?;
     let links = db::list_user_links(pool, user_id).await?;
     let workspace_invites = db::list_workspace_invites(pool, user_id, &user_email.0).await?;
-    let cursor = ops::current_cursor(pool).await?;
     let settings = db::get_user_settings(pool, user_id).await?;
     let jira = db::get_workspace_jira_status(pool, user_id, workspace_id).await?;
     // Read presence after the cursor watermark: concurrent block changes
