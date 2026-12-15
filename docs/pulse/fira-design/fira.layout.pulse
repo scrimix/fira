@@ -1,0 +1,17 @@
+layout Fira {
+  // Where each module and person stands in the player: percent across, percent down.
+  // People on the left, their working copies next, the owners of tasks, time and files in the middle, the change feed, links and storage on the right.
+  diagram {
+    Person at (6, 50);
+    WorkingCopy at (26, 50);
+
+    Membership at (52, 10);
+    TaskList at (52, 37);
+    Calendar at (52, 63);
+    FileStore at (52, 90);
+
+    ChangeFeed at (80, 37);
+    Links at (80, 63);
+    Bucket at (80, 90);
+  }
+}

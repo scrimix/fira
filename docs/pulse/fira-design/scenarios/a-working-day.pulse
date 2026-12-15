@@ -1,0 +1,133 @@
+// Everything goes right.
+scenarios for "../fira.pulse" {
+  // Maya sets up a project, Cara plans and does the work and attaches a mockup, Ben (a dev) follows without seeing Cara's time.
+  scenario AWorkingDay {
+    run until 3h;
+
+    // Owns the Studio workspace; sets up projects and roles.
+    Person Maya;
+    // A member; does the work, often on the train.
+    Person Cara;
+    // A contractor with the dev role: sees only his own time.
+    Person Ben;
+
+    Workspace Studio { personal: false; }
+    Session MayaTab { holder: Maya; workspace: Studio; }
+    Session CaraTab { holder: Cara; workspace: Studio; }
+    Session BenTab { holder: Ben; workspace: Studio; }
+
+    // Each tab starts from a snapshot; then Maya creates the project and sets the roles.
+    story SetUp at 0s {
+      ChangeFeed -> Snapshot(Studio, 0) -> WorkingCopy
+      Project Launch;
+      WorkingCopy -> CreateProject(Launch, Studio, "Launch") -> Membership
+      Membership -> ProjectCreated(Launch, Studio, "Launch") -> ChangeFeed
+      ProjectMember MayaInLaunch;
+      WorkingCopy -> AddMember(MayaInLaunch, Launch, Maya, owner) -> Membership
+      Membership -> MemberAdded(MayaInLaunch, Launch, Maya, owner) -> ChangeFeed
+      ProjectMember CaraInLaunch;
+      WorkingCopy -> AddMember(CaraInLaunch, Launch, Cara, member) -> Membership
+      Membership -> MemberAdded(CaraInLaunch, Launch, Cara, member) -> ChangeFeed
+      ProjectMember BenInLaunch;
+      WorkingCopy -> AddMember(BenInLaunch, Launch, Ben, dev) -> Membership
+      Membership -> MemberAdded(BenInLaunch, Launch, Ben, dev) -> ChangeFeed
+      ChangeFeed -> Nudge(Studio, 4) -> WorkingCopy
+      WorkingCopy -> PullChanges(0) -> ChangeFeed
+      ChangeFeed -> MemberChanged(BenInLaunch, 4) -> WorkingCopy
+    }
+
+    // Maya captures the task; the other two tabs get it from the log.
+    story MayaAddsTask at 10min {
+      Task Landing;
+      LocalTask MayaLanding { task: Landing; holder: Maya; }
+      Op MayaCreates { holder: Maya; }
+      Maya -> NewTask(MayaLanding, "Landing page") -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> CreateTask(MayaCreates, Landing, Launch, "Landing page") -> TaskList
+      TaskList -> TaskSaved(MayaCreates, Landing, "Landing page", now()) -> ChangeFeed
+      TaskList -> OpAccepted(MayaCreates) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 5) -> WorkingCopy
+      // Maya's tab skips its own row.
+      WorkingCopy -> PullChanges(4) -> ChangeFeed
+      ChangeFeed -> OwnEcho(MayaCreates, 5) -> WorkingCopy
+      // Cara's tab.
+      WorkingCopy -> PullChanges(4) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page", 5) -> WorkingCopy
+      LocalTask CaraLanding { task: Landing; holder: Cara; }
+      WorkingCopy -> ShowTask(CaraLanding, "Landing page") -> Cara
+      // Ben's tab.
+      WorkingCopy -> PullChanges(4) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page", 5) -> WorkingCopy
+      LocalTask BenLanding { task: Landing; holder: Ben; }
+      WorkingCopy -> ShowTask(BenLanding, "Landing page") -> Ben
+    }
+
+    // Cara plans two hours. Maya sees the block; Ben only sees that there is private time.
+    story CaraPlans at 20min {
+      TimeBlock CaraMorning;
+      LocalBlock CaraSeesMorning { block: CaraMorning; holder: Cara; }
+      Op CaraPlansOp { holder: Cara; }
+      Cara -> PlanTime(CaraLanding, 120) -> WorkingCopy
+      WorkingCopy -> ShowBlock(CaraSeesMorning, 120) -> Cara
+      wait 2s;
+      WorkingCopy -> PlanBlock(CaraPlansOp, CaraMorning, Landing, Cara, 120) -> Calendar
+      Calendar -> BlockSaved(CaraPlansOp, CaraMorning, Landing, 120) -> ChangeFeed
+      Calendar -> OpAccepted(CaraPlansOp) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 6) -> WorkingCopy
+      WorkingCopy -> PullChanges(5) -> ChangeFeed
+      ChangeFeed -> OwnEcho(CaraPlansOp, 6) -> WorkingCopy
+      WorkingCopy -> PullChanges(5) -> ChangeFeed
+      ChangeFeed -> BlockChanged(CaraMorning, Landing, Cara, 120, 6) -> WorkingCopy
+      LocalBlock MayaSeesMorning { block: CaraMorning; holder: Maya; }
+      WorkingCopy -> ShowBlock(MayaSeesMorning, 120) -> Maya
+      WorkingCopy -> PullChanges(5) -> ChangeFeed
+      ChangeFeed -> TimePrivate(Landing, 6) -> WorkingCopy
+      WorkingCopy -> ShowPrivateTime(BenLanding) -> Ben
+    }
+
+    // The mockup goes straight to the server, not through the outbox; the log tells the others.
+    story CaraAttaches at 30min {
+      Attachment Mockup;
+      Cara -> AttachFile(CaraLanding, "mockup.png") -> WorkingCopy
+      WorkingCopy -> UploadFile(Mockup, Landing, "mockup.png") -> FileStore
+      StoredFile MockupBytes { attachment: Mockup; }
+      FileStore -> PutFile(MockupBytes) -> Bucket
+      Bucket -> FileStored(MockupBytes) -> FileStore
+      FileStore -> AttachmentListed(Mockup, Landing, "mockup.png") -> ChangeFeed
+      ChangeFeed -> Nudge(Studio, 7) -> WorkingCopy
+      WorkingCopy -> PullChanges(6) -> ChangeFeed
+      ChangeFeed -> AttachmentAdded(Mockup, Landing, "mockup.png", 7) -> WorkingCopy
+      WorkingCopy -> ShowAttachment(CaraLanding, "mockup.png") -> Cara
+      WorkingCopy -> PullChanges(6) -> ChangeFeed
+      ChangeFeed -> AttachmentAdded(Mockup, Landing, "mockup.png", 7) -> WorkingCopy
+      WorkingCopy -> ShowAttachment(MayaLanding, "mockup.png") -> Maya
+    }
+
+    // Cara finishes the session and renames the task to the scope she did.
+    story CaraFinishes at 140min {
+      Op CaraDone { holder: Cara; }
+      Cara -> MarkDone(CaraSeesMorning) -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> CompleteBlock(CaraDone, CaraMorning) -> Calendar
+      Calendar -> BlockCompleted(CaraDone, CaraMorning) -> ChangeFeed
+      Calendar -> OpAccepted(CaraDone) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 8) -> WorkingCopy
+      WorkingCopy -> PullChanges(7) -> ChangeFeed
+      ChangeFeed -> BlockDone(CaraMorning, 8) -> WorkingCopy
+
+      Op CaraRenames { holder: Cara; }
+      Cara -> TypeTitle(CaraLanding, "Landing page v1") -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> RenameTask(CaraRenames, Landing, "Landing page v1") -> TaskList
+      TaskList -> TaskSaved(CaraRenames, Landing, "Landing page v1", now()) -> ChangeFeed
+      TaskList -> OpAccepted(CaraRenames) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 9) -> WorkingCopy
+      WorkingCopy -> PullChanges(7) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page v1", 9) -> WorkingCopy
+      WorkingCopy -> ShowTask(MayaLanding, "Landing page v1") -> Maya
+      WorkingCopy -> PullChanges(7) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page v1", 9) -> WorkingCopy
+      WorkingCopy -> ShowTask(BenLanding, "Landing page v1") -> Ben
+    }
+  }
+}

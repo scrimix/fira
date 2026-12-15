@@ -1,0 +1,127 @@
+// Failures: attachments and deleting a task.
+scenarios for "../fira.pulse" {
+  // Cara works two hours on Landing and attaches a mockup. The scenarios below start here.
+  scenario LandingWithWork {
+    run until 4h;
+
+    // Owns the Studio workspace; sets up projects and roles.
+    Person Maya;
+    // A member; does the work, often on the train.
+    Person Cara;
+
+    Workspace Studio { personal: false; }
+    Workspace CaraHome { personal: true; }
+    Session MayaTab { holder: Maya; workspace: Studio; }
+    Session CaraTab { holder: Cara; workspace: Studio; }
+
+    // The project and Landing, as in AWorkingDay.
+    story SetUp at 0s {
+      ChangeFeed -> Snapshot(Studio, 0) -> WorkingCopy
+      Project Launch;
+      WorkingCopy -> CreateProject(Launch, Studio, "Launch") -> Membership
+      Membership -> ProjectCreated(Launch, Studio, "Launch") -> ChangeFeed
+      ProjectMember MayaInLaunch;
+      WorkingCopy -> AddMember(MayaInLaunch, Launch, Maya, owner) -> Membership
+      Membership -> MemberAdded(MayaInLaunch, Launch, Maya, owner) -> ChangeFeed
+      ProjectMember CaraInLaunch;
+      WorkingCopy -> AddMember(CaraInLaunch, Launch, Cara, member) -> Membership
+      Membership -> MemberAdded(CaraInLaunch, Launch, Cara, member) -> ChangeFeed
+
+      Task Landing;
+      LocalTask MayaLanding { task: Landing; holder: Maya; }
+      Op MayaCreates { holder: Maya; }
+      Maya -> NewTask(MayaLanding, "Landing page") -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> CreateTask(MayaCreates, Landing, Launch, "Landing page") -> TaskList
+      TaskList -> TaskSaved(MayaCreates, Landing, "Landing page", now()) -> ChangeFeed
+      TaskList -> OpAccepted(MayaCreates) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 4) -> WorkingCopy
+      WorkingCopy -> PullChanges(0) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page", 4) -> WorkingCopy
+      LocalTask CaraLanding { task: Landing; holder: Cara; }
+      WorkingCopy -> ShowTask(CaraLanding, "Landing page") -> Cara
+    }
+
+    story CaraWorks at 10min {
+      TimeBlock CaraMorning;
+      LocalBlock CaraSeesMorning { block: CaraMorning; holder: Cara; }
+      Op CaraPlans { holder: Cara; }
+      Cara -> PlanTime(CaraLanding, 120) -> WorkingCopy
+      WorkingCopy -> ShowBlock(CaraSeesMorning, 120) -> Cara
+      wait 2s;
+      WorkingCopy -> PlanBlock(CaraPlans, CaraMorning, Landing, Cara, 120) -> Calendar
+      Calendar -> BlockSaved(CaraPlans, CaraMorning, Landing, 120) -> ChangeFeed
+      Calendar -> OpAccepted(CaraPlans) -> WorkingCopy
+
+      Attachment Mockup;
+      Cara -> AttachFile(CaraLanding, "mockup.png") -> WorkingCopy
+      WorkingCopy -> UploadFile(Mockup, Landing, "mockup.png") -> FileStore
+      StoredFile MockupBytes { attachment: Mockup; }
+      FileStore -> PutFile(MockupBytes) -> Bucket
+      Bucket -> FileStored(MockupBytes) -> FileStore
+      FileStore -> AttachmentListed(Mockup, Landing, "mockup.png") -> ChangeFeed
+
+      wait 2h;
+      Op CaraDone { holder: Cara; }
+      Cara -> MarkDone(CaraSeesMorning) -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> CompleteBlock(CaraDone, CaraMorning) -> Calendar
+      Calendar -> BlockCompleted(CaraDone, CaraMorning) -> ChangeFeed
+      Calendar -> OpAccepted(CaraDone) -> WorkingCopy
+    }
+  }
+
+  // Cara captures a task and attaches a file at once. The upload is REST and overtakes the task.create still in the outbox.
+  scenario AttachBeforeSync extends LandingWithWork {
+    story CaraCaptures at 3h {
+      Task Brief;
+      LocalTask CaraBrief { task: Brief; holder: Cara; }
+      Op CaraCreates { holder: Cara; }
+      Cara -> NewTask(CaraBrief, "Client brief") -> WorkingCopy
+      Attachment BriefPdf;
+      Cara -> AttachFile(CaraBrief, "brief.pdf") -> WorkingCopy
+      WorkingCopy -> UploadFile(BriefPdf, Brief, "brief.pdf") -> FileStore
+      FileStore -> UploadRefused(BriefPdf, "task not found") -> WorkingCopy
+      WorkingCopy -> ShowError("Could not save the attachment") -> Cara
+      WorkingCopy -> CreateTask(CaraCreates, Brief, Launch, "Client brief") -> TaskList
+      TaskList -> TaskSaved(CaraCreates, Brief, "Client brief", now()) -> ChangeFeed
+      TaskList -> OpAccepted(CaraCreates) -> WorkingCopy
+    }
+  }
+
+  // Maya removes Cara from the project; Cara's tab has not heard yet. The file is written before the access check, which then refuses.
+  scenario RemovedMemberUploads extends LandingWithWork {
+    story MayaRemovesCara at 3h {
+      WorkingCopy -> RemoveMember(CaraInLaunch) -> Membership
+      Membership -> MemberRemoved(CaraInLaunch) -> ChangeFeed
+    }
+
+    story CaraAttaches at 181min {
+      Attachment Notes;
+      Cara -> AttachFile(CaraLanding, "notes.md") -> WorkingCopy
+      WorkingCopy -> UploadFile(Notes, Landing, "notes.md") -> FileStore
+      StoredFile NotesBytes { attachment: Notes; }
+      FileStore -> PutFile(NotesBytes) -> Bucket
+      Bucket -> FileStored(NotesBytes) -> FileStore
+      FileStore -> UploadRefused(Notes, "not in project") -> WorkingCopy
+      WorkingCopy -> ShowError("Could not save the attachment") -> Cara
+    }
+  }
+
+  // Maya deletes Landing. Its files go from the bucket, and Cara's completed two hours go with the task.
+  scenario DeleteErasesTime extends LandingWithWork {
+    story MayaDeletes at 3h {
+      Op MayaDeletesOp { holder: Maya; }
+      Maya -> RemoveTask(MayaLanding) -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> DeleteTask(MayaDeletesOp, Landing) -> TaskList
+      TaskList -> DeleteFile(MockupBytes, Mockup) -> Bucket
+      Bucket -> FileDeleted(MockupBytes, Mockup) -> TaskList
+      TaskList -> TaskDeleted(MayaDeletesOp, Landing) -> ChangeFeed
+      TaskList -> OpAccepted(MayaDeletesOp) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 9) -> WorkingCopy
+      WorkingCopy -> PullChanges(8) -> ChangeFeed
+      ChangeFeed -> TaskGone(Landing, 9) -> WorkingCopy
+    }
+  }
+}

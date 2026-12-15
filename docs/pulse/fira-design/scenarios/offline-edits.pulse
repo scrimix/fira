@@ -1,0 +1,165 @@
+// Failures: Cara edits on the train, and what happens to that edit afterwards.
+scenarios for "../fira.pulse" {
+  // Cara renames Landing while offline: the tab shows it at once and the op waits in the outbox. The scenarios below start here.
+  scenario CaraOnTheTrain {
+    run until 20min;
+
+    // Owns the Studio workspace; sets up projects and roles.
+    Person Maya;
+    // A member; does the work, often on the train.
+    Person Cara;
+
+    Workspace Studio { personal: false; }
+    Workspace CaraHome { personal: true; }
+    Session MayaTab { holder: Maya; workspace: Studio; }
+    Session CaraTab { holder: Cara; workspace: Studio; }
+
+    // The project and Landing, as in AWorkingDay.
+    story SetUp at 0s {
+      ChangeFeed -> Snapshot(Studio, 0) -> WorkingCopy
+      Project Launch;
+      WorkingCopy -> CreateProject(Launch, Studio, "Launch") -> Membership
+      Membership -> ProjectCreated(Launch, Studio, "Launch") -> ChangeFeed
+      ProjectMember MayaInLaunch;
+      WorkingCopy -> AddMember(MayaInLaunch, Launch, Maya, owner) -> Membership
+      Membership -> MemberAdded(MayaInLaunch, Launch, Maya, owner) -> ChangeFeed
+      ProjectMember CaraInLaunch;
+      WorkingCopy -> AddMember(CaraInLaunch, Launch, Cara, member) -> Membership
+      Membership -> MemberAdded(CaraInLaunch, Launch, Cara, member) -> ChangeFeed
+
+      Task Landing;
+      LocalTask MayaLanding { task: Landing; holder: Maya; }
+      Op MayaCreates { holder: Maya; }
+      Maya -> NewTask(MayaLanding, "Landing page") -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> CreateTask(MayaCreates, Landing, Launch, "Landing page") -> TaskList
+      TaskList -> TaskSaved(MayaCreates, Landing, "Landing page", now()) -> ChangeFeed
+      TaskList -> OpAccepted(MayaCreates) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 4) -> WorkingCopy
+      WorkingCopy -> PullChanges(0) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page", 4) -> WorkingCopy
+      LocalTask CaraLanding { task: Landing; holder: Cara; }
+      WorkingCopy -> ShowTask(CaraLanding, "Landing page") -> Cara
+    }
+
+    // Offline: pushes fail, so the op stays Queued.
+    story CaraRenamesOffline at 1min {
+      Op CaraRenames { holder: Cara; }
+      Cara -> TypeTitle(CaraLanding, "Landing page v1") -> WorkingCopy
+    }
+  }
+
+  // Maya renames the same task online. Cara comes back: the server keeps Cara's title, Cara's tab shows Maya's.
+  scenario RenameRace extends CaraOnTheTrain {
+    story MayaRenames at 2min {
+      Op MayaRenames { holder: Maya; }
+      Maya -> TypeTitle(MayaLanding, "Landing (draft)") -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> RenameTask(MayaRenames, Landing, "Landing (draft)") -> TaskList
+      TaskList -> TaskSaved(MayaRenames, Landing, "Landing (draft)", now()) -> ChangeFeed
+      TaskList -> OpAccepted(MayaRenames) -> WorkingCopy
+      // Cara's socket is down; only Maya's tab hears the nudge.
+      ChangeFeed -> Nudge(Studio, 5) -> WorkingCopy
+      WorkingCopy -> PullChanges(4) -> ChangeFeed
+      ChangeFeed -> OwnEcho(MayaRenames, 5) -> WorkingCopy
+    }
+
+    // The `online` event pushes first; the nudge then pulls from Cara's old cursor.
+    story CaraComesOnline at 5min {
+      WorkingCopy -> RenameTask(CaraRenames, Landing, "Landing page v1") -> TaskList
+      TaskList -> TaskSaved(CaraRenames, Landing, "Landing page v1", now()) -> ChangeFeed
+      TaskList -> OpAccepted(CaraRenames) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 6) -> WorkingCopy
+      // Maya's older row is applied over Cara's newer intent; Cara's own row is skipped as an echo.
+      WorkingCopy -> PullChanges(4) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing (draft)", 5) -> WorkingCopy
+      WorkingCopy -> ShowTask(CaraLanding, "Landing (draft)") -> Cara
+      ChangeFeed -> OwnEcho(CaraRenames, 6) -> WorkingCopy
+      WorkingCopy -> PullChanges(5) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page v1", 6) -> WorkingCopy
+      WorkingCopy -> ShowTask(MayaLanding, "Landing page v1") -> Maya
+    }
+  }
+
+  // Back online, Cara reloads the page before the 2 s tick pushes. The outbox came back from IndexedDB, and the snapshot replaces it.
+  scenario ReloadAfterOffline extends CaraOnTheTrain {
+    story CaraReloads at 5min {
+      Cara -> Reload(CaraTab) -> WorkingCopy
+      WorkingCopy -> Bootstrap(Studio) -> ChangeFeed
+      ChangeFeed -> Snapshot(Studio, 4) -> WorkingCopy
+      WorkingCopy -> OutboxCleared(CaraRenames) -> WorkingCopy
+      WorkingCopy -> ShowTask(CaraLanding, "Landing page") -> Cara
+    }
+  }
+
+  // Back online, Cara switches to her personal workspace before the push: switchWorkspace re-bootstraps, and the Studio edit goes with the outbox.
+  scenario SwitchWorkspaceWhileQueued extends CaraOnTheTrain {
+    story CaraSwitches at 5min {
+      Cara -> SwitchTo(CaraTab, CaraHome) -> WorkingCopy
+      WorkingCopy -> Bootstrap(CaraHome) -> ChangeFeed
+      ChangeFeed -> Snapshot(CaraHome, 4) -> WorkingCopy
+      WorkingCopy -> OutboxCleared(CaraRenames) -> WorkingCopy
+    }
+  }
+
+  // The other order of ReloadAfterOffline: the 2 s tick pushes before Cara reloads. Nothing is lost, so whether the edit survives depends on a race the person cannot see.
+  scenario ReloadAfterPush extends CaraOnTheTrain {
+    story CaraComesOnline at 5min {
+      WorkingCopy -> RenameTask(CaraRenames, Landing, "Landing page v1") -> TaskList
+      TaskList -> TaskSaved(CaraRenames, Landing, "Landing page v1", now()) -> ChangeFeed
+      TaskList -> OpAccepted(CaraRenames) -> WorkingCopy
+      Cara -> Reload(CaraTab) -> WorkingCopy
+      WorkingCopy -> Bootstrap(Studio) -> ChangeFeed
+      ChangeFeed -> Snapshot(Studio, 5) -> WorkingCopy
+      WorkingCopy -> ShowTask(CaraLanding, "Landing page v1") -> Cara
+      // Maya's tab hears it from the log.
+      ChangeFeed -> Nudge(Studio, 5) -> WorkingCopy
+      WorkingCopy -> PullChanges(4) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page v1", 5) -> WorkingCopy
+      WorkingCopy -> ShowTask(MayaLanding, "Landing page v1") -> Maya
+    }
+  }
+
+  // The other order of SwitchWorkspaceWhileQueued: the tick pushes after the tab has switched but before the snapshot comes back.
+  // switchWorkspace sets the new workspace at once, so the Studio rename goes out as a CaraHome request, is refused, and the snapshot then clears it. Lost in both orders.
+  scenario SwitchThenPush extends CaraOnTheTrain {
+    story CaraSwitches at 5min {
+      Cara -> SwitchTo(CaraTab, CaraHome) -> WorkingCopy
+      WorkingCopy -> RenameTask(CaraRenames, Landing, "Landing page v1") -> TaskList
+      TaskList -> OpRejected(CaraRenames, "task not in scope") -> WorkingCopy
+      WorkingCopy -> Bootstrap(CaraHome) -> ChangeFeed
+      ChangeFeed -> Snapshot(CaraHome, 4) -> WorkingCopy
+      WorkingCopy -> OutboxCleared(CaraRenames) -> WorkingCopy
+    }
+  }
+
+  // Maya deletes Landing while Cara is offline. Cara's rename is rejected, which stops the queue; she plans time on another task, then reloads.
+  scenario DeletedWhileOffline extends CaraOnTheTrain {
+    story MayaDeletes at 2min {
+      Op MayaDeletesOp { holder: Maya; }
+      Maya -> RemoveTask(MayaLanding) -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> DeleteTask(MayaDeletesOp, Landing) -> TaskList
+      TaskList -> TaskDeleted(MayaDeletesOp, Landing) -> ChangeFeed
+      TaskList -> OpAccepted(MayaDeletesOp) -> WorkingCopy
+    }
+
+    story CaraComesOnline at 5min {
+      WorkingCopy -> RenameTask(CaraRenames, Landing, "Landing page v1") -> TaskList
+      TaskList -> OpRejected(CaraRenames, "task not found") -> WorkingCopy
+      WorkingCopy -> SyncFailed(CaraRenames, "task not found") -> Cara
+      // Cara does not open the pill. The 2 s tick skips while any op is in error.
+      wait 1min;
+      Op CaraPlans { holder: Cara; }
+      Cara -> PlanTime(CaraLanding, 60) -> WorkingCopy
+    }
+
+    story CaraReloads at 15min {
+      Cara -> Reload(CaraTab) -> WorkingCopy
+      WorkingCopy -> Bootstrap(Studio) -> ChangeFeed
+      ChangeFeed -> Snapshot(Studio, 5) -> WorkingCopy
+      WorkingCopy -> OutboxCleared(CaraRenames) -> WorkingCopy
+      WorkingCopy -> OutboxCleared(CaraPlans) -> WorkingCopy
+    }
+  }
+}

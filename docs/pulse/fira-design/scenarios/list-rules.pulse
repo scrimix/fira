@@ -1,0 +1,124 @@
+// Failures: the list's rules are kept by each tab on its own copy, and two people change the same task.
+scenarios for "../fira.pulse" {
+  // Landing is Cara's, parked in Later. Both tabs know it. The scenarios below start here.
+  scenario LandingInCarasLater {
+    run until 20min;
+
+    // Owns the Studio workspace; hands out the work.
+    Person Maya;
+    // A member; does the work, often on the train.
+    Person Cara;
+
+    Workspace Studio { personal: false; }
+    Session MayaTab { holder: Maya; workspace: Studio; }
+    Session CaraTab { holder: Cara; workspace: Studio; }
+
+    // The project and Landing, as in AWorkingDay.
+    story SetUp at 0s {
+      ChangeFeed -> Snapshot(Studio, 0) -> WorkingCopy
+      Project Launch;
+      WorkingCopy -> CreateProject(Launch, Studio, "Launch") -> Membership
+      Membership -> ProjectCreated(Launch, Studio, "Launch") -> ChangeFeed
+      ProjectMember MayaInLaunch;
+      WorkingCopy -> AddMember(MayaInLaunch, Launch, Maya, owner) -> Membership
+      Membership -> MemberAdded(MayaInLaunch, Launch, Maya, owner) -> ChangeFeed
+      ProjectMember CaraInLaunch;
+      WorkingCopy -> AddMember(CaraInLaunch, Launch, Cara, member) -> Membership
+      Membership -> MemberAdded(CaraInLaunch, Launch, Cara, member) -> ChangeFeed
+
+      Task Landing;
+      LocalTask MayaLanding { task: Landing; holder: Maya; }
+      Op MayaCreates { holder: Maya; }
+      Maya -> NewTask(MayaLanding, "Landing page") -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> CreateTask(MayaCreates, Landing, Launch, "Landing page") -> TaskList
+      TaskList -> TaskSaved(MayaCreates, Landing, "Landing page", now()) -> ChangeFeed
+      TaskList -> OpAccepted(MayaCreates) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 4) -> WorkingCopy
+      WorkingCopy -> PullChanges(0) -> ChangeFeed
+      ChangeFeed -> TaskChanged(Landing, "Landing page", 4) -> WorkingCopy
+      LocalTask CaraLanding { task: Landing; holder: Cara; }
+      WorkingCopy -> ShowTask(CaraLanding, "Landing page") -> Cara
+    }
+
+    // Maya gives Landing to Cara for later. Two ops, one per field.
+    story MayaHandsItOver at 1min {
+      WorkingCopy -> ShowMember(CaraInLaunch, Cara) -> Maya
+      Op MayaAssigns { holder: Maya; }
+      Maya -> AssignTo(MayaLanding, Cara) -> WorkingCopy
+      Op MayaParks { holder: Maya; }
+      Maya -> DragTo(MayaLanding, later) -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> AssignTask(MayaAssigns, Landing, Cara) -> TaskList
+      TaskList -> AssigneeSaved(MayaAssigns, Landing, Cara) -> ChangeFeed
+      TaskList -> OpAccepted(MayaAssigns) -> WorkingCopy
+      WorkingCopy -> MoveTask(MayaParks, Landing, later) -> TaskList
+      TaskList -> SectionSaved(MayaParks, Landing, later) -> ChangeFeed
+      TaskList -> OpAccepted(MayaParks) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 6) -> WorkingCopy
+      WorkingCopy -> PullChanges(4) -> ChangeFeed
+      ChangeFeed -> TaskAssigned(Landing, Cara, 5) -> WorkingCopy
+      WorkingCopy -> ShowAssignee(CaraLanding, Cara) -> Cara
+      ChangeFeed -> TaskMoved(Landing, later, 6) -> WorkingCopy
+      WorkingCopy -> ShowMove(CaraLanding, later) -> Cara
+    }
+  }
+
+  // Order 1. On the train, Cara starts Landing: Later to Now, inside her own group. Meanwhile Maya takes it off Cara.
+  // Maya's tab sees Landing in Later, so unassigning needs no move. Cara's tab sees it as hers, so starting it needs no owner.
+  scenario MayaUnassignsFirst extends LandingInCarasLater {
+    // Offline: the op waits. (The status op that goes with it, in progress, is left out.)
+    story CaraStartsOffline at 3min {
+      Op CaraStarts { holder: Cara; }
+      Cara -> DragTo(CaraLanding, now) -> WorkingCopy
+    }
+
+    story MayaUnassigns at 4min {
+      Op MayaUnassigns { holder: Maya; }
+      Maya -> AssignTo(MayaLanding, none) -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> AssignTask(MayaUnassigns, Landing, none) -> TaskList
+      TaskList -> AssigneeSaved(MayaUnassigns, Landing, none) -> ChangeFeed
+      TaskList -> OpAccepted(MayaUnassigns) -> WorkingCopy
+    }
+
+    // The server stores the section as it comes. Cara's tab then hears that Landing is nobody's, and leaves it in Now.
+    story CaraComesOnline at 6min {
+      WorkingCopy -> MoveTask(CaraStarts, Landing, now) -> TaskList
+      TaskList -> SectionSaved(CaraStarts, Landing, now) -> ChangeFeed
+      TaskList -> OpAccepted(CaraStarts) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 8) -> WorkingCopy
+      WorkingCopy -> PullChanges(6) -> ChangeFeed
+      ChangeFeed -> TaskAssigned(Landing, none, 7) -> WorkingCopy
+      WorkingCopy -> ShowAssignee(CaraLanding, none) -> Cara
+    }
+  }
+
+  // Order 2. Cara starts Landing online; Maya, on her phone in a tunnel, had already taken it off Cara while her tab still showed it in Later.
+  // If Maya's tab had heard of the move first, unassigning would also have moved Landing back to Later, and the rule would hold.
+  scenario CaraStartsFirst extends LandingInCarasLater {
+    story MayaUnassignsOffline at 3min {
+      Op MayaUnassigns { holder: Maya; }
+      Maya -> AssignTo(MayaLanding, none) -> WorkingCopy
+    }
+
+    story CaraStarts at 4min {
+      Op CaraStarts { holder: Cara; }
+      Cara -> DragTo(CaraLanding, now) -> WorkingCopy
+      wait 2s;
+      WorkingCopy -> MoveTask(CaraStarts, Landing, now) -> TaskList
+      TaskList -> SectionSaved(CaraStarts, Landing, now) -> ChangeFeed
+      TaskList -> OpAccepted(CaraStarts) -> WorkingCopy
+    }
+
+    story MayaComesOnline at 6min {
+      WorkingCopy -> AssignTask(MayaUnassigns, Landing, none) -> TaskList
+      TaskList -> AssigneeSaved(MayaUnassigns, Landing, none) -> ChangeFeed
+      TaskList -> OpAccepted(MayaUnassigns) -> WorkingCopy
+      ChangeFeed -> Nudge(Studio, 8) -> WorkingCopy
+      WorkingCopy -> PullChanges(6) -> ChangeFeed
+      ChangeFeed -> TaskMoved(Landing, now, 7) -> WorkingCopy
+      WorkingCopy -> ShowMove(MayaLanding, now) -> Maya
+    }
+  }
+}

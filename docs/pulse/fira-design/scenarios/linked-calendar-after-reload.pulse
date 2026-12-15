@@ -1,0 +1,54 @@
+// Failures: a reload asks for the linked calendar on the tab's saved copy, before the server has answered.
+// Replays a real bug (fixed in commit 27ef05f, Dec 11): after a reload the "Everywhere" overlay stayed empty until a manual refresh.
+scenarios for "../fira.pulse" {
+  // Cara's work account is linked to her personal one, and her Studio tab shows both calendars. The scenarios below start here.
+  scenario CaraSeesEverywhere {
+    run until 20min;
+
+    // A member of Studio; also keeps a personal account for the gym and the dentist.
+    Person Cara;
+    // Cara's personal account.
+    Person CaraPersonal;
+
+    Workspace Studio { personal: false; }
+    Session CaraTab { holder: Cara; workspace: Studio; }
+    Link CaraLink { work: Cara; personal: CaraPersonal; }
+
+    story LinkAndLook at 0s {
+      ChangeFeed -> Snapshot(Studio, 0) -> WorkingCopy
+      WorkingCopy -> AcceptLink(CaraLink) -> Links
+      Links -> LinkAccepted(CaraLink) -> WorkingCopy
+      LinkedView FirstLook { holder: Cara; link: CaraLink; since: 0; }
+      WorkingCopy -> LoadLinkedCalendar(FirstLook) -> Links
+      Links -> LinkedCalendar(FirstLook, 3) -> WorkingCopy
+    }
+  }
+
+  // Before 27ef05f. On reload the saved copy (IndexedDB) already says the link is accepted, so the App effect asks at once.
+  // Assumed: that early request fails, since the tab has not bootstrapped yet, and the loader is silent on failure. The bootstrap then writes the same link back, the effect's inputs have not changed, and nothing asks again.
+  scenario ReloadBeforeFix extends CaraSeesEverywhere {
+    story CaraReloads at 10min {
+      LinkedView AfterReload { holder: Cara; link: CaraLink; since: 10min; }
+      Cara -> Reload(CaraTab) -> WorkingCopy
+      WorkingCopy -> LoadLinkedCalendar(AfterReload) -> Links
+      Links -> LinkedCalendarFailed(AfterReload, "asked before the bootstrap") -> WorkingCopy
+      WorkingCopy -> Bootstrap(Studio) -> ChangeFeed
+      ChangeFeed -> Snapshot(Studio, 0) -> WorkingCopy
+    }
+  }
+
+  // Today: the same early request, and after the snapshot loadOverlays asks again.
+  // The early request is still made on the saved copy, and still fails silently; only this path asks a second time.
+  scenario ReloadToday extends CaraSeesEverywhere {
+    story CaraReloads at 10min {
+      LinkedView AfterReload { holder: Cara; link: CaraLink; since: 10min; }
+      Cara -> Reload(CaraTab) -> WorkingCopy
+      WorkingCopy -> LoadLinkedCalendar(AfterReload) -> Links
+      Links -> LinkedCalendarFailed(AfterReload, "asked before the bootstrap") -> WorkingCopy
+      WorkingCopy -> Bootstrap(Studio) -> ChangeFeed
+      ChangeFeed -> Snapshot(Studio, 0) -> WorkingCopy
+      WorkingCopy -> LoadLinkedCalendar(AfterReload) -> Links
+      Links -> LinkedCalendar(AfterReload, 3) -> WorkingCopy
+    }
+  }
+}

@@ -1,0 +1,405 @@
+// Fira: tasks in a sectioned list, time blocks on a calendar, attachments, and the edits that change them, across people, workspaces and offline tabs.
+// Today's design, read from the code (api/src, web/src/store). Cut by what each part takes care of, not by file: ops.rs holds the writes of TaskList and Calendar.
+// Holes: invites, subtasks, tags, estimates, the work/personal overlay, plan board and its history, goals, Google Calendar, Jira, Notion and the CLI.
+// Gap in the language: every tab runs the same client, so it is one module (WorkingCopy); each person's copies are their own instances.
+
+system Fira {
+  // ------------------------------------------------------------------ what there is to know
+
+  // Who works where, and with which role.
+  knowledge Workspaces {
+    entity Person;
+    entity Workspace { personal: Bool; }
+    entity Project {
+      workspace: id Workspace from CreateProject;
+      title: Text from CreateProject;
+    }
+    // owner and inactive are passive; a dev sees only their own time in the project.
+    enum Role { owner, lead, member, dev, inactive }
+    entity ProjectMember {
+      project: id Project from AddMember;
+      person: id Person from AddMember;
+      role: Role from AddMember, RoleChanged;
+      status: lifecycle;
+    }
+    lifecycle ProjectMember {
+      Invited -> Active on MemberAdded;
+      Active -> Removed on MemberRemoved;
+    }
+
+    message CreateProject { project: id Project; workspace: id Workspace; title: Text; }
+    message ProjectCreated { project: id Project; workspace: id Workspace; title: Text; }
+    message AddMember {
+      member: id ProjectMember;
+      project: id Project;
+      person: id Person;
+      role: Role;
+    }
+    message MemberAdded {
+      member: id ProjectMember;
+      project: id Project;
+      person: id Person;
+      role: Role;
+    }
+    message RemoveMember { member: id ProjectMember; }
+    message MemberRemoved { member: id ProjectMember; }
+    message RoleChanged { member: id ProjectMember; role: Role; }
+  }
+
+  // The work: what is to be done in a project.
+  knowledge Tasks {
+    // The list's sections. In a shared project, Now is grouped by assignee: an unassigned task belongs in Later.
+    enum Section { now, later, recurring, someday, done }
+    entity Task {
+      project: id Project from CreateTask;
+      title: Text from TaskSaved;
+      // Each comes as its own op (task.set_section, task.set_assignee), stored as it arrives.
+      section: Section? from SectionSaved;
+      assignee: id Person? from AssigneeSaved;
+      // When the server last changed it.
+      savedAt: Number from TaskSaved;
+      // The time record: completed blocks that still exist.
+      spent: Number = sum(
+          b in TimeBlock where b.task == self and b.status == Completed and not b.erased: b.minutes
+        );
+      status: lifecycle;
+    }
+    // NotOnServer: the person made it on their tab and the op has not been accepted yet.
+    lifecycle Task {
+      NotOnServer -> Open on TaskSaved;
+      Open -> Open on TaskSaved;
+      Open -> Deleted on TaskDeleted;
+    }
+
+    message CreateTask { op: id Op; task: id Task; project: id Project; newTitle: Text; }
+    message RenameTask { op: id Op; task: id Task; newTitle: Text; }
+    message DeleteTask { op: id Op; task: id Task; }
+    message MoveTask { op: id Op; task: id Task; toSection: Section; }
+    message AssignTask { op: id Op; task: id Task; newAssignee: id Person?; }
+    message TaskSaved { op: id Op; task: id Task; title: Text; savedAt: Number; }
+    message SectionSaved { op: id Op; task: id Task; section: Section; }
+    message AssigneeSaved { op: id Op; task: id Task; assignee: id Person?; }
+    message TaskDeleted { op: id Op; task: id Task; }
+  }
+
+  // When the work happens: sessions on a person's calendar, attached to a task.
+  knowledge Calendar {
+    entity TimeBlock {
+      task: id Task from PlanBlock;
+      // Whose calendar it is on, not the task's assignee.
+      owner: id Person from PlanBlock;
+      minutes: Number from PlanBlock;
+      // Deleting the task deletes its blocks with it (ON DELETE CASCADE); nobody tells Calendar.
+      erased: Bool = task.status == Deleted;
+      status: lifecycle;
+    }
+    lifecycle TimeBlock {
+      NotOnServer -> Planned on BlockSaved;
+      Planned -> Completed on BlockCompleted;
+    }
+
+    message PlanBlock {
+      op: id Op;
+      block: id TimeBlock;
+      task: id Task;
+      owner: id Person;
+      minutes: Number;
+    }
+    message CompleteBlock { op: id Op; block: id TimeBlock; }
+    message BlockSaved { op: id Op; block: id TimeBlock; task: id Task; minutes: Number; }
+    message BlockCompleted { op: id Op; block: id TimeBlock; }
+  }
+
+  // Files that belong to a task, and the bytes behind them.
+  knowledge Files {
+    entity Attachment {
+      task: id Task from UploadFile;
+      name: Text from UploadFile;
+      status: lifecycle;
+    }
+    lifecycle Attachment {
+      Uploading -> Listed on AttachmentListed;
+      Uploading -> Refused on UploadRefused;
+      Listed -> Gone on FileDeleted;
+    }
+    // The bytes in the bucket, under project/task/attachment.
+    entity StoredFile {
+      attachment: id Attachment;
+      status: lifecycle;
+    }
+    lifecycle StoredFile {
+      Absent -> Stored on FileStored;
+      Stored -> Removed on FileDeleted;
+    }
+
+    // REST, not an op: the file goes straight to the server, ahead of anything still in the outbox.
+    message UploadFile { attachment: id Attachment; task: id Task; name: Text; }
+    message PutFile { file: id StoredFile; }
+    message FileStored { file: id StoredFile; }
+    message DeleteFile { file: id StoredFile; attachment: id Attachment; }
+    message FileDeleted { file: id StoredFile; attachment: id Attachment; }
+    message AttachmentListed { attachment: id Attachment; task: id Task; name: Text; }
+    message UploadRefused { attachment: id Attachment; reason: Text; }
+  }
+
+  // A person's work and personal accounts, linked so that each calendar can show the other ("Everywhere").
+  knowledge Links {
+    entity Link {
+      work: id Person;
+      personal: id Person;
+      status: lifecycle;
+    }
+    lifecycle Link {
+      Requested -> Accepted on LinkAccepted;
+    }
+
+    message AcceptLink { link: id Link; }
+    message LinkAccepted { link: id Link; }
+    // The partner account's blocks, for the overlay. Not part of the change log: asked for, and only then.
+    message LoadLinkedCalendar { view: id LinkedView; }
+    message LinkedCalendar { view: id LinkedView; blocks: Number; }
+    message LinkedCalendarFailed { view: id LinkedView; reason: Text; }
+  }
+
+  // What a person does on a tab, and what the tab shows them.
+  knowledge Working {
+    // The linked account's calendar as a tab shows it. Since: when the tab was opened.
+    entity LinkedView {
+      holder: id Person;
+      link: id Link;
+      since: Number;
+      blocks: Number from LinkedCalendar;
+      status: lifecycle;
+    }
+    lifecycle LinkedView {
+      Empty -> Shown on LinkedCalendar;
+    }
+
+    // The tab's own copy of a task.
+    entity LocalTask {
+      task: id Task;
+      holder: id Person;
+      title: Text from NewTask, TypeTitle, ShowTask mirrors task.title;
+      // What the tab believes; the list rules are applied to these.
+      section: Section? from DragTo, ShowMove mirrors task.section;
+      assignee: id Person? from AssignTo, ShowAssignee mirrors task.assignee;
+    }
+    // A time block as a tab shows it.
+    entity LocalBlock {
+      block: id TimeBlock;
+      holder: id Person;
+    }
+    // Which workspace a person's tab is in: every request carries it (X-Workspace-Id).
+    entity Session {
+      holder: id Person;
+      workspace: id Workspace from SwitchTo;
+    }
+
+    message NewTask { copy: id LocalTask; title: Text; }
+    message TypeTitle { copy: id LocalTask; title: Text; }
+    message RemoveTask { copy: id LocalTask; }
+    // Dragging a task between sections. Into Now or Recurring it also becomes in progress.
+    message DragTo { copy: id LocalTask; section: Section; }
+    // Choosing who a task is for, or nobody. Unassigning a task the tab sees in Now also moves it to Later (setTaskAssignee).
+    message AssignTo { copy: id LocalTask; assignee: id Person?; }
+    message ShowMove { copy: id LocalTask; section: Section; }
+    // The assignee picker: the project's members.
+    message ShowMember { member: id ProjectMember; person: id Person; }
+    message ShowAssignee { copy: id LocalTask; assignee: id Person?; }
+    message PlanTime { copy: id LocalTask; length: Number; }
+    message MarkDone { view: id LocalBlock; }
+    message AttachFile { copy: id LocalTask; name: Text; }
+    message SwitchTo { session: id Session; workspace: id Workspace; }
+    message Reload { session: id Session; }
+
+    message ShowTask { copy: id LocalTask; title: Text; }
+    message ShowBlock { view: id LocalBlock; length: Number; }
+    // A dev sees "Private time excluded" instead of a teammate's blocks.
+    message ShowPrivateTime { copy: id LocalTask; }
+    message ShowAttachment { copy: id LocalTask; name: Text; }
+    message ShowError { reason: Text; }
+    // The sync pill: "N pending", "Offline · N", "Error · N".
+    message SyncFailed { op: id Op; reason: Text; }
+  }
+
+  // The outbox, the change log, and what each tab is told.
+  knowledge Sync {
+    // One intent a person expressed, from the moment it is made until the server has it.
+    entity Op {
+      holder: id Person;
+      status: lifecycle;
+    }
+    lifecycle Op {
+      Queued -> Sent on CreateTask;
+      Queued -> Sent on RenameTask;
+      Queued -> Sent on DeleteTask;
+      Queued -> Sent on MoveTask;
+      Queued -> Sent on AssignTask;
+      Queued -> Sent on PlanBlock;
+      Queued -> Sent on CompleteBlock;
+      Sent -> Accepted on OpAccepted;
+      Sent -> Rejected on OpRejected;
+      Rejected -> Discarded on DiscardOp;
+      // applyBootstrap sets `outbox: []`: on reload, on switching workspace, after a stale move.
+      Queued -> Dropped on OutboxCleared;
+      Rejected -> Dropped on OutboxCleared;
+    }
+
+    message OpAccepted { op: id Op; }
+    message OpRejected { op: id Op; reason: Text; }
+    message DiscardOp { op: id Op; }
+    // Nobody is told: the tab clears its own queue.
+    message OutboxCleared { op: id Op; }
+
+    // A WS signal that the workspace's log moved. It carries nothing else.
+    message Nudge { workspace: id Workspace; seq: Number; }
+    message PullChanges { since: Number; }
+    message Bootstrap { workspace: id Workspace; }
+    message Snapshot { workspace: id Workspace; cursor: Number; }
+
+    // Rows of /api/changes, as each reader is allowed to see them.
+    message TaskChanged { task: id Task; title: Text; seq: Number; }
+    message TaskGone { task: id Task; seq: Number; }
+    message TaskMoved { task: id Task; section: Section; seq: Number; }
+    message TaskAssigned { task: id Task; assignee: id Person?; seq: Number; }
+    message BlockChanged {
+      block: id TimeBlock;
+      task: id Task;
+      owner: id Person;
+      minutes: Number;
+      seq: Number;
+    }
+    message BlockDone { block: id TimeBlock; seq: Number; }
+    // What a dev gets instead of a teammate's block: only that the task has private time.
+    message TimePrivate { task: id Task; seq: Number; }
+    message AttachmentAdded { attachment: id Attachment; task: id Task; name: Text; seq: Number; }
+    message MemberChanged { member: id ProjectMember; seq: Number; }
+    // A row whose op_id this tab sent: skipped.
+    message OwnEcho { op: id Op; seq: Number; }
+  }
+
+  // ------------------------------------------------------------------ who decides what
+
+  // Who is in which project, and with which role. The workspace owner decides.
+  module Membership {
+    knows: Workspaces;
+    writes: Workspace, Project, ProjectMember;
+  }
+
+  // The project's list: what work exists, what it is called, which section it is in and whose it is. Stores each field as it comes; the rules between them are kept by the tab.
+  module TaskList {
+    knows: Workspaces, Tasks, Calendar, Files, Sync;
+    writes: Task;
+    // Task.spent sums the task's completed blocks; deleting a task finds its attachments and their files.
+    reads: ProjectMember, TimeBlock.task, TimeBlock.status, TimeBlock.minutes, Attachment,
+      StoredFile.attachment;
+  }
+
+  // Each person's calendar: when work on a task happens, and which sessions were done. A dev may only plan and complete their own.
+  module Calendar {
+    knows: Workspaces, Tasks, Calendar, Sync;
+    writes: TimeBlock;
+    reads: ProjectMember, Task.project, Task.status;
+  }
+
+  // The list of a task's attachments: whether a file may be attached, and which files a task has.
+  module FileStore {
+    knows: Workspaces, Tasks, Files;
+    writes: Attachment;
+    reads: Task.project, Task.status, ProjectMember;
+  }
+
+  // Who is told about each accepted change, and what they may see of it: by workspace, by project membership, and without teammates' time for a dev.
+  module ChangeFeed {
+    knows: Workspaces, Tasks, Calendar, Files, Sync;
+    reads: Task, TimeBlock, Attachment, ProjectMember;
+  }
+
+  // A person's own copy of their workspace and the changes they made that the server has not accepted yet. Decides when to throw both away and start over from a snapshot. Keeps the list rules (a task in Now has an owner).
+  module WorkingCopy {
+    knows: Workspaces, Tasks, Calendar, Files, Links, Working, Sync;
+    writes: LocalTask, LocalBlock, Session, Op, LinkedView;
+  }
+
+  // Keeps the bytes of every attached file (S3 / Tigris). Its files are its own list, not updated together with FileStore's, so the two can disagree; nobody compares them.
+  module Bucket {
+    knows: Files;
+    writes: StoredFile;
+  }
+
+  // Whose calendar a person may see beside their own: a work and a personal account that both agreed to be linked.
+  module Links {
+    knows: Workspaces, Calendar, Links;
+    writes: Link;
+    reads: TimeBlock;
+  }
+
+  // ------------------------------------------------------------------ what must hold, most important first
+
+  // Nothing a person did disappears without them deciding so.
+  constraint NoSilentLoss {
+    kind: obligation;
+    formula { forall o in Op: o.status != Dropped }
+  }
+
+  // A dev never holds a teammate's time block of that project.
+  constraint DevSeesOwnTimeOnly {
+    kind: obligation;
+    formula {
+      forall l in LocalBlock:
+        (
+          exists m in ProjectMember where m.person == l.holder and m.project == l.block.task.project:
+            m.status == Active and m.role == dev
+        )
+        => l.block.owner == l.holder
+    }
+  }
+
+  // Once an upload is decided, every stored file belongs to a listed attachment, and every listed attachment has its file.
+  constraint NoOrphanFiles {
+    kind: resource;
+    formula {
+      (
+        forall f in StoredFile:
+          f.status == Stored and f.attachment.status != Uploading => f.attachment.status == Listed
+      )
+      and (
+          forall a in Attachment:
+            a.status == Listed => exists f in StoredFile where f.attachment == a: f.status == Stored
+        )
+    }
+  }
+
+  // Completed time stays on record. Assumed: the time log outlives the task (README: "completed blocks record time spent").
+  constraint TimeSpentKept {
+    kind: quality;
+    formula { forall b in TimeBlock: b.status == Completed => not b.erased }
+  }
+
+  // A task in Now has somebody it is for: Now is grouped by assignee, and an unassigned task there has no group (the code's comment in setTaskAssignee).
+  constraint NowHasOwner {
+    kind: quality;
+    formula { forall t in Task: t.status == Open and t.section == now => t.assignee != none }
+  }
+
+  // A minute after a tab is opened with an accepted link, it shows the linked calendar. Assumed: a minute is long enough, and an empty overlay is wrong, not merely slow.
+  constraint LinkedCalendarShown {
+    kind: quality;
+    formula {
+      forall v in LinkedView:
+        v.link.status == Accepted and now() >= v.since + 1min => v.status == Shown
+    }
+  }
+
+  // A minute after the server last changed a task, every tab with nothing pending shows what the server has.
+  constraint TabsConverge {
+    kind: quality;
+    formula {
+      forall c in LocalTask:
+        c.task.status == Open
+        and (not exists o in Op where o.holder == c.holder: o.status in [Queued, Sent, Rejected])
+        and now() >= c.task.savedAt + 1min
+        => c.title == c.task.title
+    }
+  }
+}
