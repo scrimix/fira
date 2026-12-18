@@ -332,21 +332,47 @@ export function CalendarView() {
 
   // Click anywhere outside a time block (and outside its action buttons)
   // clears the active highlight so the buttons don't linger after the
-  // user has moved on. Applies to mouse and touch alike — same gesture
-  // model both places. We use pointerdown so the deactivation feels
-  // immediate (before the click bubbles into other handlers).
+  // user has moved on. Mouse / pen deselect on pointerdown so it feels
+  // immediate. Touch waits for the finger to lift and only deselects on
+  // a tap: a finger that lands to scroll the calendar keeps the
+  // selection (the browser cancels the pointer once it takes the scroll,
+  // and a moved finger isn't a tap either).
   useEffect(() => {
+    const TAP_SLOP_PX = 10;
+    let touchStart: { id: number; x: number; y: number } | null = null;
+    const deselect = () => {
+      setLastBlockId(null);
+      setMenuBlockId(null);
+    };
     const onDocPointerDown = (e: PointerEvent) => {
       const t = e.target as HTMLElement | null;
       if (!t) return;
       // Block surface or one of its inner action buttons → leave the
       // active state alone; the block's own handler manages it.
       if (t.closest('.tblock') || t.closest('.tb-action') || t.closest('.tb-popup') || t.closest('.tb-handle') || t.closest('.tb-touchbar')) return;
-      setLastBlockId(null);
-      setMenuBlockId(null);
+      if (e.pointerType === 'touch') {
+        touchStart = { id: e.pointerId, x: e.clientX, y: e.clientY };
+        return;
+      }
+      deselect();
+    };
+    const onDocPointerUp = (e: PointerEvent) => {
+      const s0 = touchStart;
+      if (!s0 || e.pointerId !== s0.id) return;
+      touchStart = null;
+      if (Math.hypot(e.clientX - s0.x, e.clientY - s0.y) <= TAP_SLOP_PX) deselect();
+    };
+    const onDocPointerCancel = (e: PointerEvent) => {
+      if (touchStart && e.pointerId === touchStart.id) touchStart = null;
     };
     document.addEventListener('pointerdown', onDocPointerDown);
-    return () => document.removeEventListener('pointerdown', onDocPointerDown);
+    document.addEventListener('pointerup', onDocPointerUp);
+    document.addEventListener('pointercancel', onDocPointerCancel);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      document.removeEventListener('pointerup', onDocPointerUp);
+      document.removeEventListener('pointercancel', onDocPointerCancel);
+    };
   }, []);
 
   // Live day-column width, for layout decisions that depend on how much
