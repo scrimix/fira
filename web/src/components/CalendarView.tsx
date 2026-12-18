@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Briefcase, CalendarDays, Check, Link2, User, Plus, ChevronDown, ChevronRight, Copy, ExternalLink, MoreVertical, PanelBottomClose, PanelBottomOpen, Repeat, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Briefcase, CalendarDays, Check, Link2, User, Plus, ChevronDown, ChevronRight, Copy, ExternalLink, MoreHorizontal, MoreVertical, PanelBottomClose, PanelBottomOpen, Repeat, Trash2, X } from 'lucide-react';
 import { useFira } from '../store';
 import { SearchField } from './SearchField';
 import {
@@ -9,7 +9,9 @@ import {
   weekStartFor, dayOfMonthFor,
   dayAnchorFor, dayOfWeekLabelFor,
 } from '../time';
-import { useIsMobile, useIsRailStacked } from '../hooks';
+import { useIsMobile, useIsRailStacked, useIsCompactChrome, useMediaQuery } from '../hooks';
+import { TOPBAR_SLOT_ID } from './TopBar';
+import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import { UserPicker } from './UserPicker';
 import type { Project, Task, TimeBlock, GcalEvent, UUID } from '../types';
 
@@ -17,6 +19,10 @@ const HOUR_H = 56;
 const SNAP_MIN = 15;
 const RESIZE_EDGE_PX = 6;
 const CLICK_THRESHOLD_PX = 4;
+// Touch resize handles sit this far outside the block's edge: the pill
+// still visibly straddles the edge it resizes, but most of its 44px hit
+// area is off the block body (which a long-press would grab as a move).
+const HANDLE_OUTSET_PX = 4;
 
 interface DragState {
   blockId: UUID;
@@ -34,6 +40,15 @@ interface DragState {
   pointerId: number;
   pointerType: string;
   wasActive: boolean;
+  // Started from a touch resize handle: resizes only, never opens the
+  // task on release and keeps the block selected so the handles stay.
+  fromHandle?: boolean;
+}
+
+// Width of the hour-label column, read from the DOM because CSS owns it
+// (--cal-gutter in calendar.css).
+function gutterWidth(grid: HTMLElement): number {
+  return grid.querySelector('.cal-gutter')?.getBoundingClientRect().width ?? 56;
 }
 
 interface PlacedBlock {
@@ -165,6 +180,18 @@ export function CalendarView() {
   const setDayOffset = useFira((s) => s.setDayOffset);
   const isMobile = useIsMobile();
   const isRailStacked = useIsRailStacked();
+  // Short / narrow screens: the toolbar moves into the top bar's slot.
+  // TopBar renders above us in the same commit, so the slot is in the
+  // DOM by the time this layout effect runs.
+  const inTopbar = useIsCompactChrome();
+  // No hover = touch screen: block actions move out of the block into a
+  // full-size action bar (see .tb-touchbar), since 18px icons over the
+  // title are too small for a finger.
+  const isTouch = useMediaQuery('(hover: none)');
+  const [topbarSlot, setTopbarSlot] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    setTopbarSlot(inTopbar ? document.getElementById(TOPBAR_SLOT_ID) : null);
+  }, [inTopbar]);
   const [taskRailCollapsed, setTaskRailCollapsed] = useState(true);
   // Mobile shows a 3-day window centered on today+dayOffset; desktop shows
   // the standard 7-day week. Both modes feed a common `gridAnchor` (column
@@ -314,7 +341,7 @@ export function CalendarView() {
       if (!t) return;
       // Block surface or one of its inner action buttons → leave the
       // active state alone; the block's own handler manages it.
-      if (t.closest('.tblock') || t.closest('.tb-action') || t.closest('.tb-popup')) return;
+      if (t.closest('.tblock') || t.closest('.tb-action') || t.closest('.tb-popup') || t.closest('.tb-handle') || t.closest('.tb-touchbar')) return;
       setLastBlockId(null);
       setMenuBlockId(null);
     };
@@ -328,7 +355,8 @@ export function CalendarView() {
   useLayoutEffect(() => {
     const g = innerGridRef.current;
     if (!g) return;
-    const measure = () => setColWidth((g.getBoundingClientRect().width - 56) / dayCount);
+    // Gutter width comes from CSS (--cal-gutter: narrower on phones).
+    const measure = () => setColWidth((g.getBoundingClientRect().width - gutterWidth(g)) / dayCount);
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(g);
@@ -339,7 +367,7 @@ export function CalendarView() {
     const g = innerGridRef.current;
     if (!g) return null;
     const rect = g.getBoundingClientRect();
-    const gutter = 56;
+    const gutter = gutterWidth(g);
     return { left: rect.left + gutter, top: rect.top + 44, width: (rect.width - gutter) / dayCount };
   };
 
@@ -386,6 +414,10 @@ export function CalendarView() {
     else if (offsetY <= RESIZE_EDGE_PX) mode = 'resize-top';
 
     if (e.pointerType === 'touch') {
+      // On touch the body only ever moves: a 6px edge is too thin to hit
+      // on purpose, so resizing goes through the handles the selected
+      // block shows (see onHandlePointerDown).
+      mode = 'move';
       // Pre-lock: tap → activate / open. Long-press → drag. We arm a
       // timer and show the "pressing" visual immediately so the gesture
       // feels acknowledged. Movement before the timer fires (or pointer
@@ -483,6 +515,35 @@ export function CalendarView() {
     });
   };
 
+  // Touch resize handles on the selected block. No long-press: the
+  // handle is an explicit "resize" target, so the gesture locks at once
+  // and the calendar doesn't scroll under it.
+  const onHandlePointerDown = (
+    e: React.PointerEvent, b: TimeBlock, taskId: UUID,
+    mode: 'resize-top' | 'resize-bottom',
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    cancelBlockHold();
+    setMenuBlockId(null);
+    const { day, start_min, dur_min } = blockToGrid(b.start_at, b.end_at, gridAnchor);
+    freezeBlockDrag();
+    navigator.vibrate?.(8);
+    setDrag({
+      blockId: b.id, mode,
+      startX: e.clientX, startY: e.clientY,
+      origStartMin: start_min, origDurMin: dur_min, origDay: day,
+      curStartMin: start_min, curDurMin: dur_min, curDay: day,
+      moved: false,
+      pointerId: e.pointerId,
+      taskId,
+      pointerType: e.pointerType,
+      wasActive: true,
+      fromHandle: true,
+    });
+  };
+
   // Document-level pointer listeners while a drag is active. Using window
   // events avoids losing the drag if the block element re-renders into a
   // different day column (which unmounts the source and would lose pointer
@@ -530,7 +591,14 @@ export function CalendarView() {
     const onUp = (e: PointerEvent) => {
       const d = dragRef.current;
       if (!d || e.pointerId !== d.pointerId) return;
-      if (d.moved) {
+      if (d.fromHandle) {
+        // Resize from a handle: commit if anything changed, and leave
+        // the block selected so another tweak is one touch away.
+        if (d.moved && (d.curStartMin !== d.origStartMin || d.curDurMin !== d.origDurMin)) {
+          const { start_at, end_at } = gridToBlock(d.curDay, d.curStartMin, d.curDurMin, gridAnchor);
+          updateBlock(d.blockId, { start_at, end_at });
+        }
+      } else if (d.moved) {
         if (
           d.curStartMin !== d.origStartMin ||
           d.curDurMin !== d.origDurMin ||
@@ -842,86 +910,181 @@ export function CalendarView() {
     });
   };
 
+  // The toolbar has two homes: its own row on roomy screens, and the top
+  // bar on short / narrow ones (see TopBar), where only the day stepper
+  // stays visible and the filters fold into an options menu.
+  const navItems = (
+    <>
+    <div className="week-nav">
+      <button className="week-nav-btn" onClick={stepBack}
+              title={isMobile ? 'Previous day' : 'Previous week'}>‹</button>
+      <button className="week-nav-btn week-nav-today"
+              onClick={stepToday}
+              data-active={isCurrentRange}
+              title={isMobile ? 'Jump to today' : 'Jump to current week'}>Today</button>
+      <button className="week-nav-btn" onClick={stepForward}
+              title={isMobile ? 'Next day' : 'Next week'}>›</button>
+    </div>
+    </>
+  );
+  const filterItems = (
+    <>
+    <UserPicker
+      users={users}
+      meId={meId}
+      activeId={activePersonId}
+      onSelect={(id) => { if (id) setActivePerson(id); }}
+      ariaLabel="Viewing calendar of"
+    />
+    {/* Segmented, not a flipping verb: both destinations stay on
+      * screen and the lit segment says which one you're in. Keeps
+      * the active workspace's name visible either way, and the
+      * label stops changing width as you toggle. */}
+    {activePersonId === meId && sourceFlags.length > 0 && (
+      <div className="seg cal-seg" role="group" aria-label="Calendar sources">
+        <button
+          data-active={!allSourcesOn || undefined}
+          onClick={() => setAllSources(false)}
+          title={`Show only ${activeWorkspaceTitle ?? 'this workspace'}`}
+        >
+          <span className="cal-seg-name">{activeWorkspaceTitle ?? 'This one'}</span>
+        </button>
+        <button
+          data-active={allSourcesOn || undefined}
+          onClick={() => setAllSources(true)}
+          title={`Show ${otherSourceNames} alongside ${activeWorkspaceTitle ?? 'this workspace'} (read-only)`}
+        >
+          Everywhere
+        </button>
+      </div>
+    )}
+    {/* One label in both states — the pill's lit styling carries
+      * on/off. The old "Hide logged only" read as "hide only the
+      * logged ones", i.e. the opposite of what it did. */}
+    {jiraConnected && (
+      <button
+        className="link-toggle"
+        aria-pressed={showLoggedOnly}
+        data-active={showLoggedOnly || undefined}
+        onClick={() => setShowLoggedOnly(!showLoggedOnly)}
+        title={showLoggedOnly
+          ? 'Showing only blocks logged to Jira — click to show every block'
+          : 'Show only blocks already logged to Jira'}
+      >
+        {showLoggedOnly && <Check size={14} strokeWidth={2} aria-hidden />}
+        Logged only
+      </button>
+    )}
+    </>
+  );
+  const toolbarItems = (
+    <>
+    <div className="week-nav">
+      <button className="week-nav-btn" onClick={stepBack}
+              title={isMobile ? 'Previous day' : 'Previous week'}>‹</button>
+      <button className="week-nav-btn week-nav-today"
+              onClick={stepToday}
+              data-active={isCurrentRange}
+              title={isMobile ? 'Jump to today' : 'Jump to current week'}>Today</button>
+      <button className="week-nav-btn" onClick={stepForward}
+              title={isMobile ? 'Next day' : 'Next week'}>›</button>
+    </div>
+    <UserPicker
+      users={users}
+      meId={meId}
+      activeId={activePersonId}
+      onSelect={(id) => { if (id) setActivePerson(id); }}
+      ariaLabel="Viewing calendar of"
+    />
+    {/* Segmented, not a flipping verb: both destinations stay on
+      * screen and the lit segment says which one you're in. Keeps
+      * the active workspace's name visible either way, and the
+      * label stops changing width as you toggle. */}
+    {activePersonId === meId && sourceFlags.length > 0 && (
+      <div className="seg cal-seg" role="group" aria-label="Calendar sources">
+        <button
+          data-active={!allSourcesOn || undefined}
+          onClick={() => setAllSources(false)}
+          title={`Show only ${activeWorkspaceTitle ?? 'this workspace'}`}
+        >
+          <span className="cal-seg-name">{activeWorkspaceTitle ?? 'This one'}</span>
+        </button>
+        <button
+          data-active={allSourcesOn || undefined}
+          onClick={() => setAllSources(true)}
+          title={`Show ${otherSourceNames} alongside ${activeWorkspaceTitle ?? 'this workspace'} (read-only)`}
+        >
+          Everywhere
+        </button>
+      </div>
+    )}
+    {/* One label in both states — the pill's lit styling carries
+      * on/off. The old "Hide logged only" read as "hide only the
+      * logged ones", i.e. the opposite of what it did. */}
+    {jiraConnected && (
+      <button
+        className="link-toggle"
+        aria-pressed={showLoggedOnly}
+        data-active={showLoggedOnly || undefined}
+        onClick={() => setShowLoggedOnly(!showLoggedOnly)}
+        title={showLoggedOnly
+          ? 'Showing only blocks logged to Jira — click to show every block'
+          : 'Show only blocks already logged to Jira'}
+      >
+        {showLoggedOnly && <Check size={14} strokeWidth={2} aria-hidden />}
+        Logged only
+      </button>
+    )}
+    {/* Desktop: inline at the right end of the toolbar, sharing
+     * the line with Today / user picker / link toggles. CSS
+     * hides this copy on phone widths in favor of the strip
+     * below. */}
+    <div className="totals cal-totals-inline">
+      <span className="totals-done"><span className="totals-label">Done</span><strong>{fmtMin(completedMin)}</strong></span>
+      <span className="totals-planned"><span className="totals-label">Planned</span><strong>{fmtMin(plannedMin)}</strong></span>
+      <span className="totals-total"><span className="totals-label">Total</span><strong>{fmtMin(totalMin)}</strong></span>
+    </div>
+    </>
+  );
+  // Any filter off its default? Shown as a dot on the options button so
+  // a folded-away filter never silently hides blocks.
+  const filtersChanged = activePersonId !== meId || allSourcesOn || loggedOnly;
+
   return (
     <div className="calendar" data-rail-collapsed={isRailStacked && taskRailCollapsed || undefined}>
-      <div className="cal-main">
-        <div className="cal-toolbar">
-          <div className="week-nav">
-            <button className="week-nav-btn" onClick={stepBack}
-                    title={isMobile ? 'Previous day' : 'Previous week'}>‹</button>
-            <button className="week-nav-btn week-nav-today"
-                    onClick={stepToday}
-                    data-active={isCurrentRange}
-                    title={isMobile ? 'Jump to today' : 'Jump to current week'}>Today</button>
-            <button className="week-nav-btn" onClick={stepForward}
-                    title={isMobile ? 'Next day' : 'Next week'}>›</button>
-          </div>
-          <UserPicker
-            users={users}
-            meId={meId}
-            activeId={activePersonId}
-            onSelect={(id) => { if (id) setActivePerson(id); }}
-            ariaLabel="Viewing calendar of"
-          />
-          {/* Segmented, not a flipping verb: both destinations stay on
-            * screen and the lit segment says which one you're in. Keeps
-            * the active workspace's name visible either way, and the
-            * label stops changing width as you toggle. */}
-          {activePersonId === meId && sourceFlags.length > 0 && (
-            <div className="seg cal-seg" role="group" aria-label="Calendar sources">
-              <button
-                data-active={!allSourcesOn || undefined}
-                onClick={() => setAllSources(false)}
-                title={`Show only ${activeWorkspaceTitle ?? 'this workspace'}`}
-              >
-                <span className="cal-seg-name">{activeWorkspaceTitle ?? 'This one'}</span>
-              </button>
-              <button
-                data-active={allSourcesOn || undefined}
-                onClick={() => setAllSources(true)}
-                title={`Show ${otherSourceNames} alongside ${activeWorkspaceTitle ?? 'this workspace'} (read-only)`}
-              >
-                Everywhere
-              </button>
-            </div>
-          )}
-          {/* One label in both states — the pill's lit styling carries
-            * on/off. The old "Hide logged only" read as "hide only the
-            * logged ones", i.e. the opposite of what it did. */}
-          {jiraConnected && (
-            <button
-              className="link-toggle"
-              aria-pressed={showLoggedOnly}
-              data-active={showLoggedOnly || undefined}
-              onClick={() => setShowLoggedOnly(!showLoggedOnly)}
-              title={showLoggedOnly
-                ? 'Showing only blocks logged to Jira — click to show every block'
-                : 'Show only blocks already logged to Jira'}
-            >
-              {showLoggedOnly && <Check size={14} strokeWidth={2} aria-hidden />}
-              Logged only
-            </button>
-          )}
-          {/* Desktop: inline at the right end of the toolbar, sharing
-           * the line with Today / user picker / link toggles. CSS
-           * hides this copy on phone widths in favor of the strip
-           * below. */}
-          <div className="totals cal-totals-inline">
-            <span className="totals-done"><span className="totals-label">Done</span><strong>{fmtMin(completedMin)}</strong></span>
-            <span className="totals-planned"><span className="totals-label">Planned</span><strong>{fmtMin(plannedMin)}</strong></span>
-            <span className="totals-total"><span className="totals-label">Total</span><strong>{fmtMin(totalMin)}</strong></span>
-          </div>
-        </div>
-        {/* Phone-only fallback row — toolbar runs out of horizontal
-         * room, so the totals get their own band below it. */}
-        <div className="totals cal-totals-strip">
-          <span className="totals-done"><span className="totals-label">Done</span><strong>{fmtMin(completedMin)}</strong></span>
-          <span className="totals-planned"><span className="totals-label">Planned</span><strong>{fmtMin(plannedMin)}</strong></span>
-          <span className="totals-total"><span className="totals-label">Total</span><strong>{fmtMin(totalMin)}</strong></span>
-        </div>
+      <div className="cal-main"
+           data-touchbar={isTouch && lastBlockId && !drag && placed.some((x) => x.block.id === lastBlockId) || undefined}>
+        {inTopbar
+          ? topbarSlot && createPortal(
+              <div className="cal-toolbar cal-toolbar-in-topbar">
+                {navItems}
+                <CalOptionsMenu changed={filtersChanged}>
+                  {/* Workspace picker lives here on phones (TopBar hides
+                    * its copy) so the top row fits next to the sync pill.
+                    * No week totals on phones — not worth the room. */}
+                  <div className="cal-options-filters">
+                    <span className="cal-options-label">Workspace</span>
+                    <WorkspaceSwitcher />
+                    <span className="cal-options-label">Showing</span>
+                    {filterItems}
+                  </div>
+                </CalOptionsMenu>
+              </div>,
+              topbarSlot,
+            )
+          : <>
+              <div className="cal-toolbar">{toolbarItems}</div>
+              {/* Phone-only fallback row — toolbar runs out of horizontal
+               * room, so the totals get their own band below it. */}
+              <div className="totals cal-totals-strip">
+                <span className="totals-done"><span className="totals-label">Done</span><strong>{fmtMin(completedMin)}</strong></span>
+                <span className="totals-planned"><span className="totals-label">Planned</span><strong>{fmtMin(plannedMin)}</strong></span>
+                <span className="totals-total"><span className="totals-label">Total</span><strong>{fmtMin(totalMin)}</strong></span>
+              </div>
+            </>}
         <div className="cal-grid-wrap" ref={gridRef} style={{ ['--hour-h' as string]: `${HOUR_H}px` }}
              data-dragging={drag?.moved ? 'true' : undefined}>
-          <div className="cal-grid" ref={innerGridRef} style={{ height: 24 * HOUR_H + 44 }}>
+          <div className="cal-grid" ref={innerGridRef} style={{ height: `calc(${24 * HOUR_H}px + var(--dayhead-h))` }}>
             <div className="cal-headcorner" />
             {dayLabels.map((lbl, i) => (
               <div key={i} className="cal-dayhead"
@@ -1225,8 +1388,36 @@ export function CalendarView() {
                         <Trash2 className="tb-icon" strokeWidth={1.75} />
                       </button>
                     );
+                    // Touch resize handles (CSS shows them only where
+                    // there's no hover): a grip bar centred on the block's
+                    // top edge and another on its bottom edge. Siblings of
+                    // the block so its overflow:hidden doesn't clip them.
+                    // Hidden while the block itself is being moved.
+                    const showHandles = lastBlockId === b.id && !(isDragging && drag.mode === 'move');
+                    const laneMid = fullWidth ? '50%' : `${((lane + 0.5) / lanes) * 100}%`;
                     return (
-                      <div key={b.id} className="tblock"
+                      <Fragment key={b.id}>
+                      {showHandles && (
+                        <>
+                          <div className="tb-handle" data-dir="up"
+                               data-grabbed={isDragging && drag.fromHandle && drag.mode === 'resize-top' ? 'true' : undefined}
+                               style={{ top: blockTopPx - HANDLE_OUTSET_PX, left: laneMid, ['--proj-color' as string]: p.color }}
+                               onPointerDown={(e) => onHandlePointerDown(e, b, t.id, 'resize-top')}
+                               onContextMenu={(e) => e.preventDefault()}
+                               aria-label="Drag to change start time">
+                            <span className="tb-handle-grip" />
+                          </div>
+                          <div className="tb-handle" data-dir="down"
+                               data-grabbed={isDragging && drag.fromHandle && drag.mode === 'resize-bottom' ? 'true' : undefined}
+                               style={{ top: blockTopPx + blockHeightPx + HANDLE_OUTSET_PX, left: laneMid, ['--proj-color' as string]: p.color }}
+                               onPointerDown={(e) => onHandlePointerDown(e, b, t.id, 'resize-bottom')}
+                               onContextMenu={(e) => e.preventDefault()}
+                               aria-label="Drag to change end time">
+                            <span className="tb-handle-grip" />
+                          </div>
+                        </>
+                      )}
+                      <div className="tblock"
                            data-state={b.state}
                            data-covers={overlaps.length > 0 ? 'true' : undefined}
                            data-task-done={t.status === 'done' ? 'true' : undefined}
@@ -1325,6 +1516,7 @@ export function CalendarView() {
                         <div className="tb-resize tb-resize-top" />
                         <div className="tb-resize tb-resize-bottom" />
                       </div>
+                      </Fragment>
                     );
                   })}
                   {(() => {
@@ -1414,6 +1606,39 @@ export function CalendarView() {
             })}
           </div>
         </div>
+        {isTouch && (() => {
+          // Touch action bar for the selected block: big labelled buttons
+          // along the bottom of the grid instead of tiny icons inside the
+          // block. Hidden while the block is being dragged.
+          const sel = lastBlockId ? placed.find((x) => x.block.id === lastBlockId) : null;
+          if (!sel || drag) return null;
+          const done = sel.block.state === 'completed';
+          return (
+            <div className="tb-touchbar" role="toolbar" aria-label="Block actions"
+                 style={{ ['--proj-color' as string]: sel.project.color }}
+                 onPointerDown={(e) => e.stopPropagation()}>
+              <span className="tb-touchbar-title">{sel.task.title}</span>
+              <div className="tb-touchbar-actions">
+                <button className="tb-touchbar-btn" data-checked={done || undefined}
+                        onClick={() => tickBlock(sel.block)}>
+                  <Check strokeWidth={2.25} />{done ? 'Done' : 'Mark done'}
+                </button>
+                <button className="tb-touchbar-btn"
+                        onClick={() => { const id = duplicateBlock(sel.block.id); if (id) setLastBlockId(id); }}>
+                  <Copy strokeWidth={1.75} />Duplicate
+                </button>
+                <button className="tb-touchbar-btn" data-danger
+                        onClick={() => { deleteBlock(sel.block.id); setLastBlockId(null); }}>
+                  <Trash2 strokeWidth={1.75} />Delete
+                </button>
+                <button className="tb-touchbar-btn"
+                        onClick={() => openTask(sel.task.id)}>
+                  <ExternalLink strokeWidth={1.75} />Open
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </div>
       <CalRail
         onDragTask={setDraggedTaskId}
@@ -1936,3 +2161,38 @@ function CalRail({ onDragTask, onTouchSchedule, collapsed, onToggleCollapsed }: 
   );
 }
 
+// Options menu for the compact (phone) toolbar: a ⋯ button in the top bar
+// that drops a panel with the workspace picker and the calendar's filters. Closes
+// on outside press or Escape. Not portaled, so nested pickers (the user
+// picker's own popover) count as "inside".
+function CalOptionsMenu({ changed, children }: { changed: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  return (
+    <div className="cal-options" ref={ref}>
+      <button type="button" className="cal-options-btn"
+              data-open={open || undefined}
+              data-changed={changed || undefined}
+              aria-expanded={open}
+              aria-label="Calendar options"
+              title="Calendar options"
+              onClick={() => setOpen(!open)}>
+        <MoreHorizontal size={16} strokeWidth={1.75} />
+      </button>
+      {open && <div className="cal-options-panel" role="dialog" aria-label="Calendar options">{children}</div>}
+    </div>
+  );
+}

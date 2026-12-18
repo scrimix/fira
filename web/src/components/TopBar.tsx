@@ -1,7 +1,10 @@
 import { Menu } from 'lucide-react';
 import { useFira } from '../store';
 import { weekStartFor, fmtWeekRange, fmtWeekSpan, fmtMonth } from '../time';
-import { useIsMobile } from '../hooks';
+import { useIsMobile, useIsCompactChrome } from '../hooks';
+
+// Page-owned controls portal into this element (see CalendarView).
+export const TOPBAR_SLOT_ID = 'topbar-slot';
 import { SyncPill, RefreshButton } from './SyncPill';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 
@@ -19,6 +22,9 @@ export function TopBar() {
   const sidebarOpen = useFira((s) => s.sidebarOpen);
 
   const isMobile = useIsMobile();
+  // On short / narrow screens the calendar portals its toolbar into the
+  // slot below instead of spending a second row on it.
+  const calendarInTopbar = useIsCompactChrome() && view === 'calendar';
 
   // Every page: its name, then (in grey) what it's showing.
   const page = { calendar: 'Calendar', list: 'List', plan: 'Plan', dashboard: 'Dashboard' }[view] ?? '';
@@ -40,16 +46,19 @@ export function TopBar() {
           <Menu size={18} strokeWidth={1.75} />
         </button>
       ) : null}
-      {!isMobile && (
+      {!isMobile && !calendarInTopbar && (
         <span className="title topbar-period">
           {page}
           {detail && <span className="topbar-detail">{detail}</span>}
         </span>
       )}
-      <div className="grow" />
+      {calendarInTopbar
+        ? <div id={TOPBAR_SLOT_ID} className="topbar-slot" />
+        : <div className="grow" />}
       {/* Workspace lives with the other "where am I / who am I" controls
           on the right, not in a breadcrumb. */}
-      <WorkspaceSwitcher />
+      {/* On phones the calendar's ⋯ menu carries the workspace picker. */}
+      {!calendarInTopbar && <WorkspaceSwitcher />}
       {playgroundMode && !isMobile && (
         <span
           className="playground-pill"

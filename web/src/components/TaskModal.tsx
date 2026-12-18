@@ -921,13 +921,15 @@ function BlockRow({
       <span className="tm-block-dur" title="Computed from start + end">{fmtMin(durMin)}</span>
       <button type="button" className="tm-block-state" data-state={state}
               style={{ ['--block-color' as string]: color }}
+              aria-label={state === 'completed' ? 'Completed — mark as planned' : 'Planned — mark as completed'}
               title={state === 'completed' ? 'Mark as planned' : 'Mark as completed'}
               onClick={() => onSave({ state: state === 'completed' ? 'planned' : 'completed' })}>
         {stale && (
           <AlertTriangle size={12} strokeWidth={2} className="tm-block-warn" aria-label="Task is marked done, but this block is still planned." />
         )}
         <span className="tm-block-state-dot" aria-hidden />
-        {state === 'completed' ? 'Completed' : 'Planned'}
+        {/* Phones show the dot alone (filled = completed, ring = planned). */}
+        <span className="tm-block-state-label">{state === 'completed' ? 'Completed' : 'Planned'}</span>
       </button>
       {/* Only your own blocks get the Jira control; others keep an empty
           slot so the columns still line up row to row. */}

@@ -2170,3 +2170,33 @@ input, textarea, select { font-family: inherit; }
 .tag-editor-popover .tag-editor-row-btn[data-on]:hover { background: var(--surface-3); }
 .tag-editor-popover .tag-editor-row-title { flex: 1; text-align: left; }
 .tag-editor-popover .tag-editor-row-btn svg { color: var(--accent); }
+
+/* ── Account settings on phones ─────────────────────────────────────────
+ * Side-by-side rows squeezed the title + description into a one-word
+ * column beside the control. Stack instead: text full width, control
+ * below and left-aligned. Long button labels ("Switch to …@…") truncate
+ * rather than wrap word by word. */
+@media (max-width: 700px) {
+  .modal.account-modal { width: calc(100vw - 16px); }
+  .account-modal .np-body { padding: 4px 16px 24px; gap: 22px; }
+  .account-profile { flex-wrap: wrap; row-gap: 10px; }
+  .account-profile .grow { flex-basis: 100%; height: 0; }
+  .settings-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 14px 16px;
+  }
+  .settings-row-desc { max-width: none; }
+  .settings-row-control {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .settings-row-control > .btn {
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

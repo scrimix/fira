@@ -22,6 +22,15 @@ export function useIsMobile(): boolean {
   return useMediaQuery('(max-width: 700px)');
 }
 
+// Phones in either orientation: narrow (portrait) or short (landscape).
+// Vertical space is what runs out first, so the calendar folds its
+// toolbar into the top bar and thins its day-header band. Keep the query
+// in sync with the matching @media block at the end of calendar.css.
+export const COMPACT_CHROME_QUERY = '(max-width: 700px), (max-height: 520px)';
+export function useIsCompactChrome(): boolean {
+  return useMediaQuery(COMPACT_CHROME_QUERY);
+}
+
 // Below this width the calendar's task rail stacks under the grid as a
 // collapsible panel instead of a side column (see calendar.css).
 export function useIsRailStacked(): boolean {

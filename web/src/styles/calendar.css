@@ -14,6 +14,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  position: relative; /* anchors the touch action bar */
 }
 .cal-toolbar {
   border-bottom: 1px solid var(--line);
@@ -205,6 +206,10 @@
 }
 
 .cal-grid-wrap {
+  /* Day-header band height. Matches the top bar on roomy screens; the
+   * compact block at the end of this file thins it on phones. The grid's
+   * inline height reads it too. */
+  --dayhead-h: var(--topbar-h);
   flex: 1;
   overflow: auto;
   position: relative;
@@ -220,7 +225,7 @@
   display: grid;
   /* minmax(0, 1fr), not 1fr: a bare 1fr won't shrink below its content's
    * min width, so columns with long nowrap titles grew wider than others. */
-  grid-template-columns: 56px repeat(7, minmax(0, 1fr));
+  grid-template-columns: var(--cal-gutter) repeat(7, minmax(0, 1fr));
   position: relative;
   min-width: 700px;
 }
@@ -234,7 +239,7 @@
   background: var(--bg);
   border-bottom: 1px solid var(--line);
   border-right: 1px solid var(--line);
-  height: var(--topbar-h);
+  height: var(--dayhead-h);
 }
 /* Day header: day name · date · planned total (right). */
 .cal-dayhead {
@@ -243,7 +248,7 @@
   background: var(--bg);
   border-bottom: 1px solid var(--line);
   border-right: 1px solid var(--line-soft);
-  height: var(--topbar-h);
+  height: var(--dayhead-h);
   padding: 0 10px;
   display: flex;
   flex-direction: row;
@@ -278,7 +283,17 @@
   .cal-dayhead .dtotal { display: none; }
 }
 .cal-dayhead[data-today="true"] .dow { color: var(--text); }
-.cal-dayhead[data-today="true"] .dnum { min-width: 24px; padding: 0 4px; box-sizing: border-box; background: var(--danger); color: var(--accent-fg); }
+/* Today: a true circle (fixed square, no side padding) so one- and
+ * two-digit dates sit with even space all round; line-height 1 keeps
+ * the digits optically centred rather than riding the line box. */
+.cal-dayhead[data-today="true"] .dnum {
+  width: 26px; height: 26px;
+  padding: 0;
+  box-sizing: border-box;
+  line-height: 1;
+  font-size: var(--fs-13);
+  background: var(--danger); color: var(--accent-fg);
+}
 .cal-dayhead[data-weekend="true"] { background: var(--weekend); }
 /* The last day borders the grid scrollbar. Modern leaves that edge open so
  * the grid ends cleanly against the track. */
@@ -1082,7 +1097,7 @@
 @media (max-width: 700px) {
   .cal-grid {
     min-width: 0;
-    grid-template-columns: 56px repeat(3, minmax(0, 1fr));
+    grid-template-columns: var(--cal-gutter) repeat(3, minmax(0, 1fr));
   }
   /* Hide the user picker on phones — the multi-person tab strip is too
    * wide and the active person almost always equals "me" on a phone
@@ -1111,4 +1126,255 @@
    * Own top inset because --bar-pad-t is 0 (no toolbar above it here). */
   .rail-head { min-width: 0; }
   .rail-search .input { font-size: var(--fs-14); }
+}
+
+/* ── Touch resize handles ───────────────────────────────────────────────
+ * The selected block shows a grip bar on its top edge (moves the start)
+ * and one on its bottom edge (moves the end): a solid capsule in the
+ * project colour with two short lines, the usual "grab here" sign. Solid
+ * and edge-hugging so it reads as part of the block, not a separate
+ * button; a --bg ring separates it from the block border. The block body
+ * only ever moves (long-press), so the gestures never compete for one
+ * finger. 44px hit area (Apple's minimum touch target) around the small
+ * grip; the element is centred on its top/left via the negative margins. */
+.tb-handle {
+  display: none;
+  place-items: center;
+  position: absolute;
+  width: 44px; height: 44px;
+  margin: -22px 0 0 -22px;
+  z-index: 11;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+.tb-handle-grip {
+  width: 28px; height: 10px;
+  border-radius: var(--r-full);
+  background-color: var(--proj-color, var(--text));
+  /* The two grip lines, drawn in the page colour. */
+  background-image:
+    linear-gradient(var(--bg), var(--bg)),
+    linear-gradient(var(--bg), var(--bg));
+  background-size: 14px 1.5px;
+  background-repeat: no-repeat;
+  background-position: center 3px, center 5.5px;
+  box-shadow: 0 0 0 2px var(--bg);
+  transition: transform 100ms ease-out;
+}
+/* In hand: swells so it reads past the thumb. */
+.tb-handle[data-grabbed="true"] .tb-handle-grip { transform: scale(1.3); }
+@media (hover: none) {
+  .tb-handle { display: grid; }
+}
+
+/* ── Compact chrome (phones, either orientation) ────────────────────────
+ * Keep in sync with COMPACT_CHROME_QUERY in hooks.ts. Vertical space is
+ * what runs out: the calendar toolbar lives in the top bar's slot (see
+ * TopBar / CalendarView), bars drop to 44px, and the day header becomes
+ * a thin strip. */
+@media (max-width: 700px), (max-height: 520px) {
+  :root { --topbar-h: 44px; --bar-h: 44px; }
+  .cal-grid-wrap { --dayhead-h: 28px; }
+  .cal-dayhead { gap: 4px; padding: 0 6px; }
+  .cal-dayhead .dow { font-size: var(--fs-12); }
+  .cal-dayhead .dnum { height: 20px; font-size: var(--fs-13); }
+  .cal-dayhead[data-today="true"] .dnum { width: 22px; height: 22px; font-size: var(--fs-12); }
+}
+/* The slot takes the room between the menu button and the right
+ * cluster. Only the day stepper and the ⋯ options button live in it;
+ * filters fold into the options panel so nothing scrolls or clips. */
+.topbar-slot {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+}
+/* Only the slot gives way; the workspace / sync / account chips keep
+ * their size, except the workspace name, which truncates last. */
+.topbar:has(.topbar-slot) > :not(.topbar-slot) { flex-shrink: 0; }
+.topbar:has(.topbar-slot) .ws-title {
+  max-width: 10ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@media (max-width: 700px), (max-height: 520px) {
+  .topbar { --gutter-x: 10px; gap: 6px; }
+}
+.cal-toolbar.cal-toolbar-in-topbar {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  border-bottom: 0;
+  gap: 6px;
+}
+.cal-toolbar-in-topbar .week-nav-btn { padding: 0 6px; min-width: 28px; }
+.cal-toolbar-in-topbar .week-nav-btn.week-nav-today { padding: 0 8px; }
+
+/* ⋯ options button + its drop-down panel. */
+.cal-options { position: relative; }
+.cal-options-btn {
+  position: relative;
+  width: 32px; height: 32px;
+  display: grid; place-items: center;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.cal-options-btn[data-open="true"] { background: var(--surface-3); color: var(--text); }
+/* A filter is off its default: a small accent dot, so a folded-away
+ * filter never hides blocks without saying so. */
+.cal-options-btn[data-changed="true"]::after {
+  content: '';
+  position: absolute;
+  top: 4px; right: 4px;
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.cal-options-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 220px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line-2);
+  border-radius: max(4px, var(--r-ctl));
+  box-shadow: var(--e-pop);
+  white-space: nowrap;
+}
+.cal-options-filters {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+/* Inside the panel the phone-width hiding / squeezing rules don't apply:
+ * there's room, so the person picker comes back and the sources toggle
+ * shows full labels. */
+.cal-options-panel .user-picker { display: block; margin-left: 0; }
+.cal-options-panel .person-select { width: 100%; justify-content: space-between; }
+.cal-options-panel .seg { display: flex; }
+.cal-options-panel .seg > button { flex: 1; justify-content: center; }
+.cal-options-panel .cal-seg-name { max-width: 14ch; }
+.cal-options-panel .link-toggle {
+  margin-left: 0;
+  padding: 0 10px;
+  font-size: var(--fs-13);
+  justify-content: center;
+}
+
+/* ── Touch action bar ───────────────────────────────────────────────────
+ * On touch screens the selected block's actions live here, along the
+ * bottom of the grid, at full finger size. The in-block icon row (and
+ * the compact kebab that opens the popup) are hidden there, so the block
+ * shows its title and the resize pills only. */
+@media (hover: none) {
+  .tblock .tb-actions { display: none; }
+}
+.tb-touchbar {
+  position: absolute;
+  left: 8px; right: 8px; bottom: 8px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line-2);
+  border-top: 3px solid var(--proj-color, var(--line-2));
+  border-radius: max(8px, var(--r-ctl));
+  box-shadow: var(--e-pop);
+}
+.tb-touchbar-title {
+  padding: 0 4px;
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tb-touchbar-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.tb-touchbar-btn {
+  min-height: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 2px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-ctl);
+  background: var(--surface-2, var(--bg));
+  color: var(--text);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tb-touchbar-btn svg { width: 18px; height: 18px; }
+.tb-touchbar-btn[data-checked] { background: var(--success); border-color: var(--success); color: var(--bg); }
+.tb-touchbar-btn[data-danger] { color: var(--danger); }
+.tb-touchbar-btn:active { background: var(--surface-3); }
+/* Short screens (phone landscape): one slim row — title left, buttons
+ * right, icon beside label — so the bar doesn't cover half the grid. */
+@media (max-height: 520px) {
+  .tb-touchbar {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 4px 4px 8px;
+    border-top-width: 1px;
+    border-left: 3px solid var(--proj-color, var(--line-2));
+  }
+  .tb-touchbar-title { flex: 1 1 auto; min-width: 0; }
+  .tb-touchbar-actions { display: flex; gap: 4px; }
+  .tb-touchbar-btn { flex-direction: row; gap: 6px; min-height: 40px; padding: 0 12px; font-size: var(--fs-12); }
+}
+/* While the bar is up, let the grid scroll far enough that a late-evening
+ * block (and its bottom resize pill) can come out from under it. */
+.cal-main[data-touchbar] .cal-grid-wrap { padding-bottom: 130px; }
+@media (max-height: 520px) {
+  .cal-main[data-touchbar] .cal-grid-wrap { padding-bottom: 70px; }
+}
+/* Workspace picker inside the ⋯ panel: full width like the rows below
+ * it, and its own dropdown opens under it, aligned left. */
+.cal-options-panel .ws-switcher { display: flex; }
+.cal-options-panel .ws-trigger { flex: 1; justify-content: space-between; }
+.cal-options-panel .ws-trigger .ws-title { max-width: none; }
+.cal-options-panel .ws-menu { left: 0; right: 0; min-width: 0; }
+.cal-options-label {
+  margin: 2px 2px -4px;
+  font-size: var(--fs-11);
+  color: var(--text-3);
+}
+
+/* ── Gutter alignment (phones) ──────────────────────────────────────────
+ * --cal-gutter is the hour-label column's width. On phones it narrows to
+ * 44px (room for "13:00"; the day columns get the rest), and the top
+ * bar's ☰ takes exactly that width with no left padding, so it sits
+ * centred over the hour labels and ‹ Today › starts on the same line as
+ * the day names below (gutter + the topbar gap = gutter + the day
+ * header's 6px padding). */
+:root { --cal-gutter: 56px; }
+@media (max-width: 700px) {
+  :root { --cal-gutter: 44px; }
+  .topbar[data-view="calendar"] { padding-left: 0; }
+  .topbar[data-view="calendar"] .topbar-menu {
+    width: var(--cal-gutter);
+    margin-left: 0;
+  }
+}
+/* Smallest phones (360px Androids): trim the stepper arrows so the row
+ * still fits next to a sync pill with a pending count. */
+@media (max-width: 374px) {
+  .cal-toolbar-in-topbar .week-nav-btn { padding: 0 4px; min-width: 24px; }
 }
