@@ -19,10 +19,24 @@ const HOUR_H = 56;
 const SNAP_MIN = 15;
 const RESIZE_EDGE_PX = 6;
 const CLICK_THRESHOLD_PX = 4;
+// A pencil tip wobbles more than a mouse while tapping.
+const PEN_TAP_SLOP_PX = 8;
 // Touch resize handles sit this far outside the block's edge: the pill
 // still visibly straddles the edge it resizes, but most of its 44px hit
 // area is off the block body (which a long-press would grab as a move).
 const HANDLE_OUTSET_PX = 4;
+const HANDLE_HIT_PX = 44;
+// Block actions popup on touch tablets: a 2×2 button grid beside the block.
+const ACTIONS_POP_W = 184;
+const ACTIONS_POP_H = 108;
+const ACTIONS_POP_GAP = 8;
+
+// Vertical box of a resize handle centred on `y`, cut off at the day's
+// edges: sticking out past midnight would make the grid scroll further.
+function handleBox(y: number): { top: number; height: number } {
+  const top = Math.max(0, y - HANDLE_HIT_PX / 2);
+  return { top, height: Math.min(24 * HOUR_H, y + HANDLE_HIT_PX / 2) - top };
+}
 
 interface DragState {
   blockId: UUID;
@@ -43,6 +57,9 @@ interface DragState {
   // Started from a touch resize handle: resizes only, never opens the
   // task on release and keeps the block selected so the handles stay.
   fromHandle?: boolean;
+  // Pencil on a touch screen: a tap on an unselected block selects it
+  // (like a finger tap) instead of opening the task.
+  tapSelects?: boolean;
 }
 
 // Width of the hour-label column, read from the DOM because CSS owns it
@@ -274,6 +291,11 @@ export function CalendarView() {
   // contract the user asked for.
   const recentTouchActivationRef = useRef<{ blockId: UUID; at: number } | null>(null);
   const ACTIVATION_GRACE_MS = 500;
+  // Same hazard for the touch action bar: it appears on the tap that
+  // selects a block, and the browser then delivers that tap's click to
+  // whatever is under the finger by then, i.e. a bar button. Only a press
+  // that started on the bar arms its buttons, for one click.
+  const touchbarArmedRef = useRef(false);
   const consumeRecentTouchActivation = (blockId: UUID): boolean => {
     const r = recentTouchActivationRef.current;
     if (!r || r.blockId !== blockId) return false;
@@ -332,8 +354,8 @@ export function CalendarView() {
 
   // Click anywhere outside a time block (and outside its action buttons)
   // clears the active highlight so the buttons don't linger after the
-  // user has moved on. Mouse / pen deselect on pointerdown so it feels
-  // immediate. Touch waits for the finger to lift and only deselects on
+  // user has moved on. Mouse deselects on pointerdown so it feels
+  // immediate. Touch / pen wait for the finger to lift and only deselects on
   // a tap: a finger that lands to scroll the calendar keeps the
   // selection (the browser cancels the pointer once it takes the scroll,
   // and a moved finger isn't a tap either).
@@ -350,7 +372,7 @@ export function CalendarView() {
       // Block surface or one of its inner action buttons → leave the
       // active state alone; the block's own handler manages it.
       if (t.closest('.tblock') || t.closest('.tb-action') || t.closest('.tb-popup') || t.closest('.tb-handle') || t.closest('.tb-touchbar')) return;
-      if (e.pointerType === 'touch') {
+      if (e.pointerType !== 'mouse') {
         touchStart = { id: e.pointerId, x: e.clientX, y: e.clientY };
         return;
       }
@@ -389,6 +411,50 @@ export function CalendarView() {
     return () => ro.disconnect();
   }, [dayCount]);
 
+  // On selection, and again after a drag: pick the phone action bar's side
+  // (away from the block), then scroll just enough to keep both resize
+  // handles and the actions in view. Blocks taller than the free area
+  // stay put.
+  const isDragActive = drag !== null;
+  const [barSide, setBarSide] = useState<'top' | 'bottom'>('bottom');
+  useLayoutEffect(() => {
+    const wrap = gridRef.current;
+    if (!isTouch || !lastBlockId || isDragActive || !wrap) return;
+    const block = wrap.querySelector<HTMLElement>('.tblock[data-active="true"]');
+    if (!block) return;
+    const HANDLE_ROOM_PX = 28;
+    const view = wrap.getBoundingClientRect();
+    const headH = wrap.querySelector('.cal-headcorner')?.getBoundingClientRect().height ?? 0;
+    const rect = block.getBoundingClientRect();
+    let freeTop = view.top + headH;
+    let freeBottom = view.bottom;
+    let top = rect.top - HANDLE_ROOM_PX;
+    let bottom = rect.bottom + HANDLE_ROOM_PX;
+
+    const bar = wrap.parentElement?.querySelector('.tb-touchbar[data-place="top"], .tb-touchbar[data-place="bottom"]');
+    if (bar) {
+      const barRoom = bar.getBoundingClientRect().height + 8;
+      // The grid can't scroll past midnight, so a block near either end of
+      // the day could never get out from under a bar on that side.
+      const edge = barRoom + HANDLE_ROOM_PX;
+      const nearStart = block.offsetTop < edge;
+      const nearEnd = 24 * HOUR_H - (block.offsetTop + block.offsetHeight) < edge;
+      const low = (rect.top + rect.bottom) / 2 > (freeTop + freeBottom) / 2;
+      const side = !nearStart && (nearEnd || low) ? 'top' : 'bottom';
+      setBarSide(side);
+      if (side === 'top') freeTop += barRoom;
+      else freeBottom -= barRoom;
+    }
+    const pop = wrap.querySelector('.tb-pop-anchor')?.getBoundingClientRect();
+    if (pop) {
+      top = Math.min(top, pop.top - ACTIONS_POP_GAP);
+      bottom = Math.max(bottom, pop.bottom + ACTIONS_POP_GAP);
+    }
+    if (bottom - top > freeBottom - freeTop) return;
+    if (bottom > freeBottom) wrap.scrollBy({ top: bottom - freeBottom, behavior: 'smooth' });
+    else if (top < freeTop) wrap.scrollBy({ top: top - freeTop, behavior: 'smooth' });
+  }, [lastBlockId, isTouch, isDragActive, isMobile]);
+
   const colGeometry = () => {
     const g = innerGridRef.current;
     if (!g) return null;
@@ -424,6 +490,7 @@ export function CalendarView() {
   };
 
   const onBlockPointerDown = (e: React.PointerEvent, b: TimeBlock, taskId: UUID) => {
+    touchbarArmedRef.current = false;
     if (e.button !== 0) return;
     // Inner buttons (X / tick / duplicate / kebab) stopPropagation on
     // their own pointerdown so they don't reach this handler — see
@@ -473,6 +540,10 @@ export function CalendarView() {
       // action button on the same gesture. Activation is deferred to
       // here so a swipe-to-scroll (cancelled in onPreMove) leaves the
       // block untouched.
+      const onPreCancel = (ev: PointerEvent) => {
+        // The browser took the gesture (scroll, palm rejection): not a tap.
+        if (ev.pointerId === blockHoldRef.current?.pointerId) cancelBlockHold();
+      };
       const onPreUp = () => {
         const h = blockHoldRef.current;
         if (!h) return;
@@ -489,11 +560,11 @@ export function CalendarView() {
       };
       window.addEventListener('pointermove', onPreMove);
       window.addEventListener('pointerup', onPreUp);
-      window.addEventListener('pointercancel', onPreUp);
+      window.addEventListener('pointercancel', onPreCancel);
       blockHoldRef.current.cleanup = () => {
         window.removeEventListener('pointermove', onPreMove);
         window.removeEventListener('pointerup', onPreUp);
-        window.removeEventListener('pointercancel', onPreUp);
+        window.removeEventListener('pointercancel', onPreCancel);
       };
       blockHoldRef.current.timer = window.setTimeout(() => {
         const h = blockHoldRef.current;
@@ -527,6 +598,12 @@ export function CalendarView() {
       return;
     }
 
+    // Pencil drags move the block at once, without the finger's long-press;
+    // the browser would otherwise scroll with it. Where the resize handles
+    // show, the body only moves, same as with a finger.
+    const isPen = e.pointerType === 'pen';
+    if (isPen) freezeBlockDrag();
+    if (isPen && isTouch) mode = 'move';
     e.preventDefault();
     setDrag({
       blockId: b.id, mode,
@@ -538,6 +615,7 @@ export function CalendarView() {
       taskId,
       pointerType: e.pointerType,
       wasActive: lastBlockId === b.id,
+      tapSelects: isPen && isTouch && lastBlockId !== b.id,
     });
   };
 
@@ -583,7 +661,8 @@ export function CalendarView() {
       if (!d || e.pointerId !== d.pointerId) return;
       const dy = e.clientY - d.startY;
       const dx = e.clientX - d.startX;
-      const moved = d.moved || Math.hypot(dx, dy) >= CLICK_THRESHOLD_PX;
+      const slop = d.pointerType === 'pen' ? PEN_TAP_SLOP_PX : CLICK_THRESHOLD_PX;
+      const moved = d.moved || Math.hypot(dx, dy) >= slop;
       const dMin = Math.round((dy / HOUR_H) * 60);
 
       let curStartMin = d.origStartMin;
@@ -617,7 +696,11 @@ export function CalendarView() {
     const onUp = (e: PointerEvent) => {
       const d = dragRef.current;
       if (!d || e.pointerId !== d.pointerId) return;
-      if (d.fromHandle) {
+      if (e.type === 'pointercancel' && !d.moved) {
+        // Interrupted before it went anywhere: not a tap. A drag that did
+        // move is kept below — iPad Safari can end a real drag with a
+        // cancel, and dropping it would snap the block back.
+      } else if (d.fromHandle) {
         // Resize from a handle: commit if anything changed, and leave
         // the block selected so another tweak is one touch away.
         if (d.moved && (d.curStartMin !== d.origStartMin || d.curDurMin !== d.origDurMin)) {
@@ -633,11 +716,13 @@ export function CalendarView() {
           const { start_at, end_at } = gridToBlock(d.curDay, d.curStartMin, d.curDurMin, gridAnchor);
           updateBlock(d.blockId, { start_at, end_at });
         }
-        // Drag committed (or completed without geometric change). Clear
-        // the active highlight so the buttons don't linger over the
-        // block the user just moved — they hadn't asked to act on it,
-        // they asked to move it.
-        setLastBlockId(null);
+        // With a mouse, clear the active highlight so the buttons don't
+        // linger over the block just moved. On touch, a selection
+        // survives the move (handles and action bar stay, following the
+        // moved block); with nothing selected, a move selects nothing.
+        setLastBlockId((cur) => (isTouch && cur ? d.blockId : null));
+      } else if (d.tapSelects) {
+        setLastBlockId(d.blockId);
       } else if (d.pointerType === 'touch' && !d.wasActive) {
         // First tap on a touch device: just activate (the action
         // buttons reveal via [data-active="true"]). Second tap, when
@@ -664,7 +749,7 @@ export function CalendarView() {
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
-  }, [drag?.blockId, drag?.pointerId, openTask, updateBlock]);
+  }, [drag?.blockId, drag?.pointerId, openTask, updateBlock, isTouch]);
 
   // Window-level move/up for the drag-to-create flow. Mirrors the existing
   // block-drag effect: events go through window so a re-render of the source
@@ -685,6 +770,9 @@ export function CalendarView() {
       const d = createDragRef.current;
       if (!d || e.pointerId !== d.pointerId) return;
       setCreateDrag(null);
+      unfreezeBlockDrag();
+      // Interrupted by the system, not released: don't open a draft.
+      if (e.type === 'pointercancel') return;
       // No movement → bare click → do nothing.
       if (d.curMin === d.anchorMin) return;
       const startMin = Math.min(d.anchorMin, d.curMin);
@@ -723,6 +811,9 @@ export function CalendarView() {
     const snap = (m: number) => Math.round(m / SNAP_MIN) * SNAP_MIN;
     const min = Math.max(0, Math.min(24 * 60, snap((y / HOUR_H) * 60)));
     e.preventDefault();
+    // Pencil draws the time range; fingers scroll. Without the freeze the
+    // browser may turn the stroke into a scroll halfway through.
+    if (e.pointerType === 'pen') freezeBlockDrag();
     setCreateDrag({
       day,
       anchorMin: min,
@@ -1076,10 +1167,46 @@ export function CalendarView() {
   // a folded-away filter never silently hides blocks.
   const filtersChanged = activePersonId !== meId || allSourcesOn || loggedOnly;
 
+  // Full-size actions for the selected block on touch screens. They float
+  // over the grid, so showing or hiding them never moves the layout.
+  const touchActions = (sel: PlacedBlock, place: 'top' | 'bottom' | 'beside') => {
+    const done = sel.block.state === 'completed';
+    return (
+      <div className="tb-touchbar" data-place={place} role="toolbar" aria-label="Block actions"
+           style={{ ['--proj-color' as string]: sel.project.color }}
+           onPointerDown={(e) => { e.stopPropagation(); touchbarArmedRef.current = true; }}
+           onClickCapture={(e) => {
+             const armed = touchbarArmedRef.current;
+             touchbarArmedRef.current = false;
+             // detail 0 = keyboard / assistive tech, no press to check.
+             if (!armed && e.detail !== 0) e.stopPropagation();
+           }}>
+        {place !== 'beside' && <span className="tb-touchbar-title">{sel.task.title}</span>}
+        <div className="tb-touchbar-actions">
+          <button className="tb-touchbar-btn" data-checked={done || undefined}
+                  onClick={() => tickBlock(sel.block)}>
+            <Check strokeWidth={2.25} />{done ? 'Done' : 'Mark done'}
+          </button>
+          <button className="tb-touchbar-btn"
+                  onClick={() => { const id = duplicateBlock(sel.block.id); if (id) setLastBlockId(id); }}>
+            <Copy strokeWidth={1.75} />Duplicate
+          </button>
+          <button className="tb-touchbar-btn" data-danger
+                  onClick={() => { deleteBlock(sel.block.id); setLastBlockId(null); }}>
+            <Trash2 strokeWidth={1.75} />Delete
+          </button>
+          <button className="tb-touchbar-btn"
+                  onClick={() => openTask(sel.task.id)}>
+            <ExternalLink strokeWidth={1.75} />Open
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="calendar" data-rail-collapsed={isRailStacked && taskRailCollapsed || undefined}>
-      <div className="cal-main"
-           data-touchbar={isTouch && lastBlockId && !drag && placed.some((x) => x.block.id === lastBlockId) || undefined}>
+      <div className="cal-main">
         {inTopbar
           ? topbarSlot && createPortal(
               <div className="cal-toolbar cal-toolbar-in-topbar">
@@ -1427,7 +1554,7 @@ export function CalendarView() {
                         <>
                           <div className="tb-handle" data-dir="up"
                                data-grabbed={isDragging && drag.fromHandle && drag.mode === 'resize-top' ? 'true' : undefined}
-                               style={{ top: blockTopPx - HANDLE_OUTSET_PX, left: laneMid, ['--proj-color' as string]: p.color }}
+                               style={{ ...handleBox(blockTopPx - HANDLE_OUTSET_PX), left: laneMid, ['--proj-color' as string]: p.color }}
                                onPointerDown={(e) => onHandlePointerDown(e, b, t.id, 'resize-top')}
                                onContextMenu={(e) => e.preventDefault()}
                                aria-label="Drag to change start time">
@@ -1435,7 +1562,7 @@ export function CalendarView() {
                           </div>
                           <div className="tb-handle" data-dir="down"
                                data-grabbed={isDragging && drag.fromHandle && drag.mode === 'resize-bottom' ? 'true' : undefined}
-                               style={{ top: blockTopPx + blockHeightPx + HANDLE_OUTSET_PX, left: laneMid, ['--proj-color' as string]: p.color }}
+                               style={{ ...handleBox(blockTopPx + blockHeightPx + HANDLE_OUTSET_PX), left: laneMid, ['--proj-color' as string]: p.color }}
                                onPointerDown={(e) => onHandlePointerDown(e, b, t.id, 'resize-bottom')}
                                onContextMenu={(e) => e.preventDefault()}
                                aria-label="Drag to change end time">
@@ -1463,13 +1590,14 @@ export function CalendarView() {
                              width: fullWidth ? 'calc(100% - 6px)' : `calc(${100 / lanes}% - 4px)`,
                            }}
                            onPointerDown={(e) => {
-                             // Mouse / pen: activate immediately — there's
-                             // no scroll-vs-press ambiguity. Touch defers
+                             // Mouse: activate immediately — there's no
+                             // scroll-vs-press ambiguity. Touch (and pencil
+                             // on a touch screen, on release) defers
                              // activation to the press-confirmation point
                              // (tap release or long-press lock, both inside
                              // onBlockPointerDown) so a swipe-to-scroll over
                              // the block doesn't leave it highlighted.
-                             if (e.pointerType !== 'touch') {
+                             if (e.pointerType === 'mouse' || (e.pointerType === 'pen' && !isTouch)) {
                                setLastBlockId(b.id);
                              }
                              // Tapping a different block closes any open
@@ -1545,6 +1673,32 @@ export function CalendarView() {
                       </Fragment>
                     );
                   })}
+                  {isTouch && !isMobile && !drag?.moved && (() => {
+                    // Tablets: actions pop up beside the selected block, so
+                    // they never sit on its handles (top and bottom edge).
+                    // The anchor spans the block; the popup is sticky in it
+                    // and stays in view along a tall block.
+                    const sel = dayPlaced.find((x) => x.block.id === lastBlockId);
+                    if (!sel) return null;
+                    const dayH = 24 * HOUR_H;
+                    const blockTop = (sel.start_min / 60) * HOUR_H;
+                    const blockH = (sel.dur_min / 60) * HOUR_H;
+                    const height = Math.max(blockH, ACTIONS_POP_H);
+                    const top = Math.max(0, Math.min(dayH - height, blockTop + (blockH - height) / 2));
+                    const roomRight = colWidth * (dayCount - dayIdx - (sel.lane + 1) / sel.lanes);
+                    const side = roomRight >= ACTIONS_POP_W + 2 * ACTIONS_POP_GAP
+                      ? { left: `calc(${((sel.lane + 1) / sel.lanes) * 100}% + ${ACTIONS_POP_GAP}px)` }
+                      : { right: `calc(${(1 - sel.lane / sel.lanes) * 100}% + ${ACTIONS_POP_GAP}px)` };
+                    return (
+                      <div className="tb-pop-anchor"
+                           style={{
+                             top, height, width: ACTIONS_POP_W, ...side,
+                             ['--pop-h' as string]: `${ACTIONS_POP_H}px`,
+                           }}>
+                        {touchActions(sel, 'beside')}
+                      </div>
+                    );
+                  })()}
                   {(() => {
                     // Popup lives outside .tblock so it isn't clipped by
                     // `overflow: hidden`. Rendered as a sibling in the day
@@ -1612,11 +1766,11 @@ export function CalendarView() {
                            data-pos={popupAbove ? 'above' : 'below'}
                            style={{
                              top,
-                             // Anchor the popup's right edge to the block's
+                             // Anchor the popup's right edge near the block's
                              // right edge so it sits directly above (or
                              // below) the kebab the user just tapped,
                              // instead of drifting to the lane's left.
-                             right: `calc(${((hit.lanes - 1 - hit.lane) / hit.lanes) * 100}% + 1px)`,
+                             right: `calc(${((hit.lanes - 1 - hit.lane) / hit.lanes) * 100}% + 5px)`,
                              ['--proj-color' as string]: hit.project.color,
                            }}
                            onPointerDown={(e) => e.stopPropagation()}
@@ -1632,38 +1786,11 @@ export function CalendarView() {
             })}
           </div>
         </div>
-        {isTouch && (() => {
-          // Touch action bar for the selected block: big labelled buttons
-          // along the bottom of the grid instead of tiny icons inside the
-          // block. Hidden while the block is being dragged.
+        {/* Phones: action bar floating over the grid, on the side away
+          * from the selected block. Stays up during a drag. */}
+        {isTouch && isMobile && (() => {
           const sel = lastBlockId ? placed.find((x) => x.block.id === lastBlockId) : null;
-          if (!sel || drag) return null;
-          const done = sel.block.state === 'completed';
-          return (
-            <div className="tb-touchbar" role="toolbar" aria-label="Block actions"
-                 style={{ ['--proj-color' as string]: sel.project.color }}
-                 onPointerDown={(e) => e.stopPropagation()}>
-              <span className="tb-touchbar-title">{sel.task.title}</span>
-              <div className="tb-touchbar-actions">
-                <button className="tb-touchbar-btn" data-checked={done || undefined}
-                        onClick={() => tickBlock(sel.block)}>
-                  <Check strokeWidth={2.25} />{done ? 'Done' : 'Mark done'}
-                </button>
-                <button className="tb-touchbar-btn"
-                        onClick={() => { const id = duplicateBlock(sel.block.id); if (id) setLastBlockId(id); }}>
-                  <Copy strokeWidth={1.75} />Duplicate
-                </button>
-                <button className="tb-touchbar-btn" data-danger
-                        onClick={() => { deleteBlock(sel.block.id); setLastBlockId(null); }}>
-                  <Trash2 strokeWidth={1.75} />Delete
-                </button>
-                <button className="tb-touchbar-btn"
-                        onClick={() => openTask(sel.task.id)}>
-                  <ExternalLink strokeWidth={1.75} />Open
-                </button>
-              </div>
-            </div>
-          );
+          return sel ? touchActions(sel, barSide) : null;
         })()}
       </div>
       <CalRail

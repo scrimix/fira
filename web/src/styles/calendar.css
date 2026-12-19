@@ -6,7 +6,7 @@
   overflow: hidden;
 }
 /* Phone overrides for the calendar live at the end of this file —
- * several base rules (notably `.cal-grid { min-width: 700px }`) are
+ * several base rules (notably `.cal-grid`'s 7-day columns) are
  * declared further down, so a top-of-file @media block loses the
  * cascade. See the "Phone overrides" section near the bottom. */
 
@@ -211,7 +211,9 @@
    * inline height reads it too. */
   --dayhead-h: var(--topbar-h);
   flex: 1;
-  overflow: auto;
+  min-height: 0;
+  /* The day columns always fit the width, so only ever scroll down. */
+  overflow: hidden auto;
   position: relative;
   /* Calendar surface should never be text-selectable: long-press on touch
    * was selecting hour labels / day headers, and click-drag on desktop
@@ -227,7 +229,6 @@
    * min width, so columns with long nowrap titles grew wider than others. */
   grid-template-columns: var(--cal-gutter) repeat(7, minmax(0, 1fr));
   position: relative;
-  min-width: 700px;
 }
 
 /* The day-header band and the app topbar have always been the same
@@ -485,7 +486,9 @@
 .tb-actions {
   position: absolute;
   top: 2px;
-  right: 2px;
+  /* In a little, so a scrollbar drawn over the last day (Firefox on
+   * Windows 11, macOS) covers less of the buttons. */
+  right: 6px;
   display: flex;
   gap: 3px;
   opacity: 0;
@@ -498,6 +501,27 @@
   z-index: 2;
 }
 .tblock:hover .tb-actions { opacity: 1; pointer-events: auto; }
+/* While the buttons show, the text under them fades out instead of poking
+ * through the gaps. A mask, so nothing reflows; first title line only. */
+@media (hover: hover) {
+  .tblock:has(> .tb-actions) { --actions-w: calc(var(--fs-18) * 3 + 6px); }
+  .tblock:has(> .tb-actions-compact) { --actions-w: var(--fs-16); }
+  .tblock:hover:has(> .tb-actions) .tb-title {
+    --title-line: 1.25em;
+    mask-image:
+      linear-gradient(to right, #000 calc(100% - var(--actions-w) - 14px), transparent calc(100% - var(--actions-w))),
+      linear-gradient(#000, #000);
+    mask-size: 100% var(--title-line), 100% calc(100% - var(--title-line));
+    mask-position: top, bottom;
+    mask-repeat: no-repeat;
+  }
+  /* Short blocks wide enough to show the start time (see the 120px
+   * container rule): the time is what sits under the button. */
+  @container (min-width: 120.02px) {
+    .tblock[data-short="true"]:hover:has(> .tb-actions) .tb-title { mask-image: none; }
+    .tblock[data-short="true"]:hover:has(> .tb-actions) .tb-meta { opacity: 0; }
+  }
+}
 /* Touch devices have no hover. Reveal the actions when the block is
  * the last-tapped one ([data-active="true"] is set on pointerdown).
  * Tap once → actions appear, tap an action to act, tap elsewhere to
@@ -1072,9 +1096,8 @@
 
 /* ── Phone overrides ────────────────────────────────────────────────────
  * Stack the rail below the calendar so touch-drag scheduling stays
- * reachable, and drop the grid's min-width so 3 columns + the 56px gutter
- * actually fit a 360px-wide screen. Lives at end-of-file so the cascade
- * beats the base `.cal-grid { min-width: 700px }` rule above. */
+ * reachable, and show 3 day columns instead of 7. Lives at end-of-file so the
+ * cascade beats the base `.cal-grid` rule above. */
 /* Tablet and phone: the rail's fixed column doesn't fit, so stack it below
  * the grid as a collapsible panel (toggle in the rail head, driven by
  * useIsRailStacked — keep the 1000px breakpoints in sync). */
@@ -1096,7 +1119,6 @@
 }
 @media (max-width: 700px) {
   .cal-grid {
-    min-width: 0;
     grid-template-columns: var(--cal-gutter) repeat(3, minmax(0, 1fr));
   }
   /* Hide the user picker on phones — the multi-person tab strip is too
@@ -1136,13 +1158,13 @@
  * button; a --bg ring separates it from the block border. The block body
  * only ever moves (long-press), so the gestures never compete for one
  * finger. 44px hit area (Apple's minimum touch target) around the small
- * grip; the element is centred on its top/left via the negative margins. */
+ * grip. */
 .tb-handle {
   display: none;
   place-items: center;
   position: absolute;
-  width: 44px; height: 44px;
-  margin: -22px 0 0 -22px;
+  width: 44px; /* top / height inline, see handleBox */
+  margin-left: -22px;
   z-index: 11;
   touch-action: none;
   -webkit-touch-callout: none;
@@ -1269,16 +1291,21 @@
 }
 
 /* ── Touch action bar ───────────────────────────────────────────────────
- * On touch screens the selected block's actions live here, along the
- * bottom of the grid, at full finger size. The in-block icon row (and
+ * On touch screens the selected block's actions live here, at full
+ * finger size, floating so they never change the layout. Phones: a bar at
+ * the top or bottom of the grid, away from the block. Tablets: a 2×2
+ * popup beside the block. The in-block icon row (and
  * the compact kebab that opens the popup) are hidden there, so the block
  * shows its title and the resize pills only. */
 @media (hover: none) {
   .tblock .tb-actions { display: none; }
+  /* Handles and the popup scroll under the day header, not over it. */
+  .cal-headcorner { z-index: 15; }
+  .cal-dayhead { z-index: 14; }
 }
 .tb-touchbar {
   position: absolute;
-  left: 8px; right: 8px; bottom: 8px;
+  left: 8px; right: 8px;
   z-index: 30;
   display: flex;
   flex-direction: column;
@@ -1289,6 +1316,32 @@
   border-top: 3px solid var(--proj-color, var(--line-2));
   border-radius: max(8px, var(--r-ctl));
   box-shadow: var(--e-pop);
+}
+.tb-touchbar[data-place="bottom"] { bottom: 8px; }
+/* Right under the day header (the phone bars above it are in the top bar). */
+.tb-touchbar[data-place="top"] { top: 36px; }
+.tb-pop-anchor {
+  position: absolute;
+  z-index: 12;
+  pointer-events: none; /* only the popup itself takes touches */
+}
+.tb-touchbar[data-place="beside"] {
+  position: sticky;
+  left: auto; right: auto;
+  top: calc(var(--dayhead-h) + 8px);
+  bottom: 8px;
+  z-index: auto;
+  height: var(--pop-h);
+  box-sizing: border-box;
+  padding: 6px;
+  border-top-width: 1px;
+  border-color: var(--proj-color, var(--line-2));
+  pointer-events: auto;
+}
+.tb-touchbar[data-place="beside"] .tb-touchbar-actions {
+  flex: 1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
 }
 .tb-touchbar-title {
   padding: 0 4px;
@@ -1324,27 +1377,6 @@
 .tb-touchbar-btn[data-checked] { background: var(--success); border-color: var(--success); color: var(--bg); }
 .tb-touchbar-btn[data-danger] { color: var(--danger); }
 .tb-touchbar-btn:active { background: var(--surface-3); }
-/* Short screens (phone landscape): one slim row — title left, buttons
- * right, icon beside label — so the bar doesn't cover half the grid. */
-@media (max-height: 520px) {
-  .tb-touchbar {
-    flex-direction: row;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 4px 4px 8px;
-    border-top-width: 1px;
-    border-left: 3px solid var(--proj-color, var(--line-2));
-  }
-  .tb-touchbar-title { flex: 1 1 auto; min-width: 0; }
-  .tb-touchbar-actions { display: flex; gap: 4px; }
-  .tb-touchbar-btn { flex-direction: row; gap: 6px; min-height: 40px; padding: 0 12px; font-size: var(--fs-12); }
-}
-/* While the bar is up, let the grid scroll far enough that a late-evening
- * block (and its bottom resize pill) can come out from under it. */
-.cal-main[data-touchbar] .cal-grid-wrap { padding-bottom: 130px; }
-@media (max-height: 520px) {
-  .cal-main[data-touchbar] .cal-grid-wrap { padding-bottom: 70px; }
-}
 /* Workspace picker inside the ⋯ panel: full width like the rows below
  * it, and its own dropdown opens under it, aligned left. */
 .cal-options-panel .ws-switcher { display: flex; }
